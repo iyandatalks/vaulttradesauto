@@ -1,0 +1,3453 @@
+//@version=6
+
+strategy("Vaulttrades FIB Retrace with OB — H1 Controlled Fib Test", overlay=true, pyramiding=0, initial_capital=5000, currency=currency.USD, process_orders_on_close=true, calc_on_order_fills=true, max_lines_count=500, max_labels_count=500, max_boxes_count=150)
+
+//====================================================
+// Inputs
+//====================================================
+
+//====================================================
+// VaultTrades automation controls
+//====================================================
+executionEnabled = input.bool(true, "Enable VaultTrades Signals", confirm=true)
+executionMode = input.string("OBSERVE", "Execution Mode", options=["OBSERVE", "LIVE"], confirm=true)
+strategyId = input.string("vault_auto_select_fib_retrace_latest", "Strategy ID", confirm=true)
+
+//====================================================
+// SILVER BULLET TRADE WINDOW GATE
+// Uses the existing Fib and existing institutional entry engine.
+// Silver Bullet windows are session filters, not trade signals.
+//====================================================
+silverBulletTimezone = input.string("America/New_York", "Silver Bullet Timezone", options=["America/New_York", "Africa/Johannesburg", "Etc/UTC", "Europe/London"])
+useEarlySilverBullet = input.bool(true, "Enable Silver Bullet 03:00–04:00")
+useAMSilverBullet    = input.bool(true, "Enable Silver Bullet 10:00–11:00")
+usePMSilverBullet    = input.bool(true, "Enable Silver Bullet 14:00–15:00")
+earlySilverBulletSession = input.session("0300-0400", "Early Silver Bullet Window")
+amSilverBulletSession    = input.session("1000-1100", "AM Silver Bullet Window")
+pmSilverBulletSession    = input.session("1400-1500", "PM Silver Bullet Window")
+showSilverBulletStatus = input.bool(true, "Show Silver Bullet Status")
+
+inEarlySilverBullet = useEarlySilverBullet and not na(time(timeframe.period, earlySilverBulletSession, silverBulletTimezone))
+inAMSilverBullet    = useAMSilverBullet and not na(time(timeframe.period, amSilverBulletSession, silverBulletTimezone))
+inPMSilverBullet    = usePMSilverBullet and not na(time(timeframe.period, pmSilverBulletSession, silverBulletTimezone))
+silverBulletActive  = inEarlySilverBullet or inAMSilverBullet or inPMSilverBullet
+silverBulletWindowName = inEarlySilverBullet ? "03:00–04:00" : inAMSilverBullet ? "10:00–11:00" : inPMSilverBullet ? "14:00–15:00" : "OUTSIDE WINDOW"
+
+// Active Fib selector — visual control only.
+// BUY = show only the Buy Fib projection.
+// SELL = show only the Sell Fib projection.
+// All calculation, confirmation, TP/SL and webhook logic remains unchanged.
+activeFib       = input.string(
+     "Auto",
+     "Active FIB",
+     options=["Buy", "Sell", "Auto"])
+showFibLevels   = input.bool(true,  "Show Fib Levels")
+showTPLevels    = input.bool(true,  "Show TP Ladder")
+showZone        = input.bool(true,  "Show Zone Box")
+showFlipMarker  = input.bool(true,  "Show Flip Marker")
+showLabels      = input.bool(true,  "Show Labels")
+
+// MTF institutional OB scanner (Pine implementation of the EA scanner contract).
+// Default gate is OFF: the existing Fib signal engine remains unchanged unless enabled.
+showMtfScanner  = input.bool(true, "Enable MTF Institutional OB Scanner")
+showMtfZones    = input.bool(true, "Show MTF OB Zones")
+mtfGateMode     = input.string("OFF", "MTF Signal Gate", options=["OFF", "OB_REQUIRED", "OB_AND_HTF"])
+mtfSwingLen     = input.int(3, "MTF Structure Swing Length", minval=2, maxval=10)
+mtfAtrLen       = input.int(14, "MTF Displacement ATR Length", minval=2)
+mtfDisplacement = input.float(0.80, "MTF Displacement Body >= ATR x", minval=0.1, step=0.05)
+mtfLookback     = input.int(60, "MTF OB Scan Lookback", minval=20, maxval=150)
+mtfConfirmBars  = input.int(20, "MTF Confirmation Window", minval=1, maxval=100)
+mtfSweepBars    = input.int(30, "MTF Sweep/Reclaim Validity", minval=1, maxval=150)
+mtfTf1          = input.timeframe("5", "MTF Engine 1")
+mtfTf2          = input.timeframe("15", "MTF Engine 2")
+mtfTf3          = input.timeframe("30", "MTF Engine 3")
+mtfTf4          = input.timeframe("60", "MTF Engine 4")
+mtfTf5          = input.timeframe("240", "MTF Engine 5")
+mtfTf6          = input.timeframe("D", "MTF Engine 6")
+showPerformance = input.bool(true, "Show Performance Table")
+performancePeriod = input.string("All History", "Performance Period", options=["Current Month", "Current Quarter", "Last 6 Months", "Year to Date", "Last 30 Closed Trades", "All History"], group="PERFORMANCE")
+enableBacktest  = input.bool(true, "Enable Fib Signal Backtest (TP ladder / SL)")
+
+//====================================================
+// ACCOUNT RISK + LOT SIZING — MATCHES EMA20 MODEL
+//====================================================
+groupSizing = "LOT SIZE & ACCOUNT RISK"
+riskMode = input.string("Percentage Risk", "Risk Calculation", options=["Percentage Risk", "Fixed Cash Risk"], group=groupSizing)
+riskPercent = input.float(1.0, "Risk Per Trade (%)", minval=0.0, maxval=100, step=0.1, group=groupSizing)
+fixedRiskCash = input.float(0.0, "Fixed Cash Risk ($)", minval=0.0, step=1.0, group=groupSizing)
+openingAccountBalance = input.float(5000.0, "Opening Account Balance ($)", minval=0.0, step=100.0, group=groupSizing)
+contractDetectionMode = input.string("Automatic", "Contract Detection", options=["Automatic", "Manual Override"], group=groupSizing)
+goldContractSize = input.float(100.0, "Gold Contract Size (units per 1.00 lot)", minval=0.01, step=1.0, group=groupSizing)
+otherContractSize = input.float(1.0, "Other Instrument Contract Size", minval=0.000001, step=1.0, group=groupSizing)
+manualContractSize = input.float(100000.0, "Manual Contract Size (units per 1.00 lot)", minval=0.000001, step=1.0, group=groupSizing)
+minimumLot = input.float(0.01, "Minimum Lot", minval=0.001, step=0.001, group=groupSizing)
+lotStep = input.float(0.01, "Lot Step", minval=0.001, step=0.001, group=groupSizing)
+useSymbolPointValue = input.bool(true, "Use Symbol Point Value", group=groupSizing)
+manualPointValue = input.float(1.0, "Manual P/L Value per Price Unit", minval=0.000001, step=0.1, group=groupSizing)
+manualSymbolToAccountFxRate = input.float(1.0, "Fallback Symbol-Currency to USD Rate", minval=0.000001, step=0.0001, group=groupSizing, tooltip="Used only if TradingView cannot convert the symbol P/L currency into the strategy account currency. Keep at 1.0 when the symbol P/L currency is already USD.")
+
+string sizingTicker = str.upper(syminfo.ticker)
+bool isGoldInstrument = str.contains(sizingTicker, "XAU") or str.contains(sizingTicker, "GOLD")
+float autoContractSize = syminfo.type == "forex" ? 100000.0 : isGoldInstrument ? goldContractSize : otherContractSize
+float effectiveContractSize = contractDetectionMode == "Manual Override" ? manualContractSize : autoContractSize
+float pointValueForSizing = useSymbolPointValue and not na(syminfo.pointvalue) and syminfo.pointvalue > 0 ? syminfo.pointvalue : manualPointValue
+f_toAccountCurrency(float symbolCurrencyValue) =>
+    float tvConvertedValue = strategy.convert_to_account(symbolCurrencyValue)
+    not na(tvConvertedValue) ? tvConvertedValue : symbolCurrencyValue * manualSymbolToAccountFxRate
+f_roundLotsDown(float rawLots) => lotStep > 0 ? math.floor(rawLots / lotStep + 1e-10) * lotStep : 0.0
+f_calculateLots(float stopDistance, float cashRisk, float pointValue, float unitsPerLot) =>
+    float riskPerLotSymbolCurrency = stopDistance * unitsPerLot * pointValue
+    float riskPerLotAccountCurrency = f_toAccountCurrency(riskPerLotSymbolCurrency)
+    float rawLots = not na(riskPerLotAccountCurrency) and riskPerLotAccountCurrency > 0 ? cashRisk / riskPerLotAccountCurrency : 0.0
+    float roundedLots = f_roundLotsDown(rawLots)
+    roundedLots >= minimumLot ? roundedLots : 0.0
+float riskBalanceNow = math.max(openingAccountBalance + strategy.netprofit + strategy.openprofit, 0.0)
+float effectiveRiskPercent = riskMode == "Percentage Risk" ? riskPercent : 0.0
+float effectiveFixedRiskCash = riskMode == "Fixed Cash Risk" ? fixedRiskCash : 0.0
+float riskCashNow = riskMode == "Percentage Risk" ? riskBalanceNow * effectiveRiskPercent / 100.0 : effectiveFixedRiskCash
+extendToCurrent = input.bool(true,  "Auto Expand With Price")
+showBreakLevels = input.bool(true,  "Show Crucial Break Levels")
+showReversalTags = input.bool(true, "Show Reversal Area Tags")
+
+labelSizeOpt    = input.string("Large", "Text Size", options=["Normal", "Large", "Huge"])
+
+buyColor        = input.color(color.lime,   "Buy Color")
+sellColor       = input.color(color.red,    "Sell Color")
+tpColor         = input.color(color.orange, "TP Color")
+fibColor        = input.color(color.blue,   "Fib Color")
+entryColor      = input.color(color.yellow, "Entry Highlight Color")
+panelTextColor  = input.color(color.black,  "Panel Text Color")
+accentColor     = input.color(color.rgb(55, 55, 55), "Panel Accent Color")
+
+panelBgHeader   = color.rgb(232, 232, 232)
+panelBgAlt      = color.rgb(244, 244, 244)
+panelBgBody     = color.rgb(250, 250, 250)
+
+zoneTransp      = input.int(88, "Zone Transparency", minval=0, maxval=100)
+entryTransp     = input.int(92, "Entry Zone Transparency", minval=0, maxval=100)
+flipTransp      = input.int(92, "Flip Marker Transparency", minval=0, maxval=100)
+
+pivotLen        = input.int(5, "Manual Swing Pivot Length", minval=2)
+autoFibTimeframe = input.bool(true, "Auto-Adjust Fib to Chart Timeframe")
+chartTfSeconds = timeframe.in_seconds()
+effectivePivotLen = autoFibTimeframe ? (chartTfSeconds <= 60 ? 5 : chartTfSeconds <= 300 ? 5 : chartTfSeconds <= 900 ? 4 : chartTfSeconds <= 1800 ? 4 : chartTfSeconds <= 3600 ? 3 : 3) : pivotLen
+fibTimeframeText = timeframe.isseconds ? str.tostring(timeframe.multiplier) + "S" : timeframe.isminutes ? (timeframe.multiplier == 60 ? "H1" : timeframe.multiplier == 30 ? "M30" : timeframe.multiplier == 15 ? "M15" : timeframe.multiplier == 5 ? "M5" : timeframe.multiplier == 1 ? "M1" : str.tostring(timeframe.multiplier) + "m") : timeframe.isdaily ? "D1" : timeframe.isweekly ? "W1" : timeframe.ismonthly ? "MN" : timeframe.period
+
+//====================================================
+// MARKET STRUCTURE / LIQUIDITY TRANSITION ENGINE
+// Early information only: this does NOT replace the
+// existing institutional/M5 execution confirmations.
+// One completed-session high and low are used as the
+// liquidity reference. CHOCH is structural, not a
+// candlestick-pattern confirmation.
+//====================================================
+
+showStructureEngine      = input.bool(true, "Show Structure Transition Engine")
+showStructureLabels     = input.bool(true, "Show CHOCH / Structure Labels")
+showStructureFib        = input.bool(true, "Show Structure Impulse Fib")
+structureUseCompletedSessionLiquidity = input.bool(true, "Use Completed Session High/Low Liquidity")
+structureInvalidateBars = input.int(20, "Structure Projection Valid Bars", minval=1)
+structureBreakBuffer    = input.float(0.0, "CHOCH Break Buffer", minval=0.0, step=0.1)
+
+// H1 is the controlling timeframe for the active market-structure state.
+// Lower-timeframe structure and OB confirmations remain supporting/execution evidence.
+h1ControlEnabled = input.bool(true, "Use H1 as Controlling Structure for Fib")
+h1ControlPivotLen = input.int(3, "H1 Control Swing Length", minval=2, maxval=10)
+
+
+//====================================================
+// TARGET LIQUIDITY / TARGET ORDER BLOCK REFERENCE
+// Mirrors the supplied Higher Liquidity Sweep & Reversal indicator.
+// This module is used ONLY for target-OB/SL location. It does not
+// alter the existing Fib entry or trade-confirmation sequence.
+//====================================================
+
+targetOBTimezone = input.string("America/New_York", "Target Liquidity Timezone")
+targetOBAsianSession = input.session("1900-0200", "Target OB Asian Session")
+targetOBLondonSession = input.session("0200-0800", "Target OB London Session")
+targetOBNewYorkSession = input.session("0800-1700", "Target OB New York Session")
+targetOBSwingLen = input.int(3, "Target Liquidity Swing Length", minval=1)
+targetOBMaxLiquidityLevels = input.int(50, "Target Stored External Liquidity Levels", minval=10, maxval=200)
+targetOBLookback = input.int(60, "Target OB Search Lookback", minval=5, maxval=200)
+targetOBDisplacementATR = input.float(0.80, "Target OB Displacement ATR", minval=0.10, step=0.10)
+targetOBKeepUntilInvalid = input.bool(true, "Keep Target OB Until Invalidated")
+showTargetOBReference = input.bool(true, "Show Target OB Reference")
+
+asiaSession     = input.session("0000-0600", "Asia Session")
+londonSession   = input.session("0700-1000", "London Session")
+nySession       = input.session("1230-1700", "New York Session")
+
+//====================================================
+// SESSION ANCHOR SELECTION
+// Auto Current Session is now the default.
+// Manual remains available as a fallback.
+//====================================================
+
+sessionSelectionMode = input.string(
+     "Auto Current Session",
+     "Session Anchor Selection",
+     options=["Auto Current Session", "Manual"])
+
+//====================================================
+// Manual anchor selections
+// These remain unchanged and are used when Manual mode
+// is selected.
+//====================================================
+
+buyStartAnchor  = input.string("Asia Low", "Buy Start Anchor", options=[
+     "Asia Low", "Asia High", "London Low", "London High", "New York Low", "New York High",
+     "Previous Day Low", "Previous Day High", "Previous Week Low", "Previous Week High",
+     "Auto Swing Low", "Auto Swing High"])
+
+buyEndAnchor    = input.string("Asia High", "Buy End Anchor", options=[
+     "Asia Low", "Asia High", "London Low", "London High", "New York Low", "New York High",
+     "Previous Day Low", "Previous Day High", "Previous Week Low", "Previous Week High",
+     "Auto Swing Low", "Auto Swing High"])
+
+sellStartAnchor = input.string("Asia High", "Sell Start Anchor", options=[
+     "Asia Low", "Asia High", "London Low", "London High", "New York Low", "New York High",
+     "Previous Day Low", "Previous Day High", "Previous Week Low", "Previous Week High",
+     "Auto Swing Low", "Auto Swing High"])
+
+sellEndAnchor   = input.string("Asia Low", "Sell End Anchor", options=[
+     "Asia Low", "Asia High", "London Low", "London High", "New York Low", "New York High",
+     "Previous Day Low", "Previous Day High", "Previous Week Low", "Previous Week High",
+     "Auto Swing Low", "Auto Swing High"])
+
+// Manual price-only overrides
+
+useManualBuyStartPrice  = input.bool(false, "Use Manual Buy Start Price")
+manualBuyStartPrice     = input.float(0.0, "Manual Buy Start Price", step=0.1)
+
+useManualBuyEndPrice    = input.bool(false, "Use Manual Buy End Price")
+manualBuyEndPrice       = input.float(0.0, "Manual Buy End Price", step=0.1)
+
+useManualSellStartPrice = input.bool(false, "Use Manual Sell Start Price")
+manualSellStartPrice    = input.float(0.0, "Manual Sell Start Price", step=0.1)
+
+useManualSellEndPrice   = input.bool(false, "Use Manual Sell End Price")
+manualSellEndPrice      = input.float(0.0, "Manual Sell End Price", step=0.1)
+
+// SILVER FLOW / STRUCTURE PROXY
+// Use the same XAGUSD data provider/feed family as the XAUUSD chart where possible.
+// Silver falling is treated as the inverted-flow vote for a Gold buy;
+// Silver rising is treated as the inverted-flow vote for a Gold sell.
+// The MA proximity band is informational only and never vetoes a setup.
+
+silverSymbol = input.symbol("OANDA:XAGUSD", "SILVER Flow Proxy Symbol")
+silverMaType = input.string("EMA", "SILVER MA Type", options=["EMA", "SMA"])
+silverMaLen = input.int(50, "SILVER MA Length", minval=1)
+silverMaTouch = input.float(0.05, "SILVER MA Neutral Band %", minval=0.0, step=0.01)
+silverStructurePivotLen = input.int(3, "SILVER Structure Pivot Length", minval=1)
+
+//====================================================
+// AGREED FIB ENTRY + CANDLE CONFIRMATION ENGINE
+// Sequence: Institutional Order -> Pullback -> Retest ->
+// Confirmation -> M5 Bull/Bear Displacement -> Entry
+//====================================================
+
+showEntryEngine       = input.bool(true, "Show Agreed Fib Entry Engine")
+showTradeTags        = input.bool(true, "Show Trade Tags")
+colorEntryCandles     = input.bool(true, "Color Confirmed Entry Candles")
+entryConfirmTF        = input.timeframe("5", "M5 Confirmation Timeframe")
+entryAtrLength        = input.int(14, "Entry ATR Length", minval=1)
+entryDisplacementATR  = input.float(0.60, "M5 Displacement ATR", minval=0.05, step=0.05)
+entryRetestBars       = input.int(8, "Maximum Pullback / Retest Bars", minval=1)
+entryMinConfluence    = input.int(60, "Minimum Fib Entry Confluence", minval=0, maxval=100)
+
+// Entry hierarchy
+
+fibEntryPreferred = 68.1
+fibEntrySecond    = 78.6
+fibEntryLast      = 88.0
+fibEarlyObservation = 61.8
+fibStop           = 125.0
+
+// TP ladder — Level Designer uses the Fib ladder as the master visual.
+
+tp1Fib = 38.2
+tp2Fib = 0.0
+tp3Fib = -23.6
+
+// Additional TP targets
+
+// TP1-TP3 remain the existing Fib targets.
+// TP4 = 1.50% from confirmed entry.
+// TP5 = final target at 1.81% from confirmed entry.
+// Stop Loss = 2.0 x confirmed M5 ATR,
+// capped at a maximum 2% price-risk distance.
+
+tp4EntryPct         = 1.50
+finalTpEntryPct     = 1.81
+stopLossAtrMultiplier = 2.0
+maxStopRiskPct      = 2.0
+
+// Candle colours
+
+bullCandle61Color = input.color(color.rgb(0, 180, 90), "Bullish 61.8 Confirmation Candle")
+bullCandle68Color = input.color(color.rgb(0, 220, 120), "Bullish 68.1 Preferred Entry Candle")
+bullCandle78Color = input.color(color.rgb(255, 193, 7), "Bullish 78.6 Entry Candle")
+bullCandle88Color = input.color(color.rgb(255, 152, 0), "Bullish 88 Entry Candle")
+
+bearCandle61Color = input.color(color.rgb(210, 40, 40), "Bearish 61.8 Confirmation Candle")
+bearCandle68Color = input.color(color.rgb(235, 60, 60), "Bearish 68.1 Preferred Entry Candle")
+bearCandle78Color = input.color(color.rgb(255, 87, 34), "Bearish 78.6 Entry Candle")
+bearCandle88Color = input.color(color.rgb(183, 28, 28), "Bearish 88 Entry Candle")
+
+//====================================================
+// Persistent source variables
+//====================================================
+
+var float asiaHigh = na
+var float asiaLow = na
+var int asiaHighBar = na
+var int asiaLowBar = na
+
+var float londonHigh = na
+var float londonLow = na
+var int londonHighBar = na
+var int londonLowBar = na
+
+var float nyHigh = na
+var float nyLow = na
+var int nyHighBar = na
+var int nyLowBar = na
+
+var float pdHigh = na
+var float pdLow = na
+var float pwHigh = na
+var float pwLow = na
+
+var float lastPivotHigh = na
+var float lastPivotLow = na
+var int lastPivotHighBar = na
+var int lastPivotLowBar = na
+
+// Completed-session liquidity references
+var float structureLiquidityHigh = na
+var float structureLiquidityLow = na
+var int structureLiquidityHighBar = na
+var int structureLiquidityLowBar = na
+
+// Structural transition state. The projection follows the latest valid
+// institutional impulse and can be replaced after an opposite sweep + CHOCH.
+var bool bullLiquidityArmed = false
+var bool bearLiquidityArmed = false
+var bool bullStructureActive = false
+var bool bearStructureActive = false
+var bool bullChochPrinted = false
+var bool bearChochPrinted = false
+var string autoActiveFib = "Buy"
+var string structureTransitionStatus = "Waiting for Sweep"
+
+var float bullLiquiditySweepPrice = na
+var float bearLiquiditySweepPrice = na
+var int bullLiquiditySweepBar = na
+var int bearLiquiditySweepBar = na
+var float bullSweepChochLevel = na
+var float bearSweepChochLevel = na
+
+var float bullStructureStartPrice = na
+var float bullStructureEndPrice = na
+var int bullStructureStartBar = na
+var int bullStructureEndBar = na
+
+var float bearStructureStartPrice = na
+var float bearStructureEndPrice = na
+var int bearStructureStartBar = na
+var int bearStructureEndBar = na
+
+var float bullStructureHL = na
+var float bullStructureHH = na
+var float bearStructureLH = na
+var float bearStructureLL = na
+
+var int bullStructureChochBar = na
+var int bearStructureChochBar = na
+
+// Confirmed impulse anchors remain immutable for the active setup/trade cycle.
+var bool bullStructureFibLocked = false
+var bool bearStructureFibLocked = false
+var float bullLockedFibStartPrice = na
+var float bullLockedFibEndPrice = na
+var int bullLockedFibStartBar = na
+var int bullLockedFibEndBar = na
+var float bearLockedFibStartPrice = na
+var float bearLockedFibEndPrice = na
+var int bearLockedFibStartBar = na
+var int bearLockedFibEndBar = na
+var bool bullTradeCycleActive = false
+var bool bearTradeCycleActive = false
+var int lifecycleClosedTrades = 0
+var int bullTradeEntryBar = na
+var int bearTradeEntryBar = na
+
+//====================================================
+// AUTO CURRENT SESSION MEMORY
+//====================================================
+
+var string lastActiveSession = "Asia"
+
+//====================================================
+// Helpers
+//====================================================
+
+lblSize = labelSizeOpt == "Normal" ? size.normal : labelSizeOpt == "Large" ? size.large : size.huge
+
+f_buyLevel(_top, _bot, _pct) =>
+    _top - ((_top - _bot) * _pct / 100.0)
+
+f_sellLevel(_top, _bot, _pct) =>
+    _bot + ((_top - _bot) * _pct / 100.0)
+
+f_midLevel(_top, _bot) =>
+    (_top + _bot) / 2.0
+
+f_drawLine(_old, _x1, _y, _x2, _col, _width, _style) =>
+    if not na(_old)
+        line.delete(_old)
+    line.new(_x1, _y, _x2, _y, xloc=xloc.bar_index, extend=extend.none, color=_col, width=_width, style=_style)
+
+f_drawLabel(_old, _x, _y, _txt, _tc, _style) =>
+    if not na(_old)
+        label.delete(_old)
+    label.new(_x, _y, _txt, xloc=xloc.bar_index, style=_style, color=color.new(color.black, 100), textcolor=_tc, size=lblSize)
+
+f_srcPrice(_src) =>
+    switch _src
+        "Asia Low" => asiaLow
+        "Asia High" => asiaHigh
+        "London Low" => londonLow
+        "London High" => londonHigh
+        "New York Low" => nyLow
+        "New York High" => nyHigh
+        "Previous Day Low" => pdLow
+        "Previous Day High" => pdHigh
+        "Previous Week Low" => pwLow
+        "Previous Week High" => pwHigh
+        "Auto Swing Low" => lastPivotLow
+        "Auto Swing High" => lastPivotHigh
+        => na
+
+f_srcBar(_src) =>
+    switch _src
+        "Asia Low" => asiaLowBar
+        "Asia High" => asiaHighBar
+        "London Low" => londonLowBar
+        "London High" => londonHighBar
+        "New York Low" => nyLowBar
+        "New York High" => nyHighBar
+        "Previous Day Low" => bar_index - 1
+        "Previous Day High" => bar_index - 1
+        "Previous Week Low" => bar_index - 1
+        "Previous Week High" => bar_index - 1
+        "Auto Swing Low" => lastPivotLowBar
+        "Auto Swing High" => lastPivotHighBar
+        => na
+
+f_price(_useManual, _manualPrice, _autoPrice) =>
+    _useManual ? _manualPrice : _autoPrice
+
+f_yesNo(_b) =>
+    _b ? "YES" : "NO"
+
+//====================================================
+// CONFIRMED H1 STRUCTURAL AUTHORITY
+// The H1 close through the protected swing changes the
+// controlling Fib direction. Lower-TF CHOCH/OB states do
+// not independently overwrite this controlling direction.
+// State updates only on confirmed H1 bars (no intrabar flip).
+//====================================================
+f_h1ControlState() =>
+    var float h1LastPivotHigh = na
+    var float h1LastPivotLow = na
+    var int h1Direction = 0
+    var float h1ProtectedLow = na
+    var float h1ProtectedHigh = na
+    var float h1BullLegLow = na
+    var float h1BullLegHigh = na
+    var float h1BearLegHigh = na
+    var float h1BearLegLow = na
+    var bool h1BullLocked = false
+    var bool h1BearLocked = false
+
+    float h1PH = ta.pivothigh(high, h1ControlPivotLen, h1ControlPivotLen)
+    float h1PL = ta.pivotlow(low, h1ControlPivotLen, h1ControlPivotLen)
+
+    if barstate.isconfirmed
+        if not na(h1PH)
+            h1LastPivotHigh := h1PH
+        if not na(h1PL)
+            h1LastPivotLow := h1PL
+
+        if h1Direction == 0
+            if not na(h1LastPivotHigh) and close > h1LastPivotHigh and not na(h1LastPivotLow)
+                h1Direction := 1
+                h1ProtectedLow := h1LastPivotLow
+                h1BullLegLow := h1LastPivotLow
+                h1BullLegHigh := high
+                h1BullLocked := false
+            else if not na(h1LastPivotLow) and close < h1LastPivotLow and not na(h1LastPivotHigh)
+                h1Direction := -1
+                h1ProtectedHigh := h1LastPivotHigh
+                h1BearLegHigh := h1LastPivotHigh
+                h1BearLegLow := low
+                h1BearLocked := false
+
+        else if h1Direction == 1
+            if na(h1BullLegHigh) or high > h1BullLegHigh
+                h1BullLegHigh := high
+                h1BullLocked := false
+            // Refresh the protected higher low only when a higher pivot low confirms.
+            if not na(h1PL) and (na(h1ProtectedLow) or h1PL > h1ProtectedLow)
+                h1ProtectedLow := h1PL
+
+            // A confirmed H1 close below the protected higher low
+            // invalidates the prior bullish Fib and starts the bearish leg.
+            if not na(h1ProtectedLow) and close < h1ProtectedLow
+                h1Direction := -1
+                h1BearLegHigh := h1BullLegHigh
+                h1BearLegLow := low
+                h1ProtectedHigh := h1LastPivotHigh
+                h1BearLocked := false
+
+        else if h1Direction == -1
+            if na(h1BearLegLow) or low < h1BearLegLow
+                h1BearLegLow := low
+                h1BearLocked := false
+            // Refresh the protected lower high only when a lower pivot high confirms.
+            if not na(h1PH) and (na(h1ProtectedHigh) or h1PH < h1ProtectedHigh)
+                h1ProtectedHigh := h1PH
+
+            // A confirmed H1 close above the protected lower high
+            // invalidates the bearish Fib and restores bullish control.
+            if not na(h1ProtectedHigh) and close > h1ProtectedHigh and not na(h1LastPivotLow)
+                h1Direction := 1
+                h1ProtectedLow := h1LastPivotLow
+                h1BullLegLow := h1LastPivotLow
+                h1BullLegHigh := high
+                h1BullLocked := false
+
+        // Lock an impulse endpoint only after the corresponding H1 pivot confirms.
+        if h1Direction == 1 and not na(h1PH) and not na(h1BullLegHigh) and math.abs(h1PH - h1BullLegHigh) <= syminfo.mintick
+            h1BullLocked := true
+        if h1Direction == -1 and not na(h1PL) and not na(h1BearLegLow) and math.abs(h1PL - h1BearLegLow) <= syminfo.mintick
+            h1BearLocked := true
+
+    [h1Direction, h1BullLegLow, h1BullLegHigh, h1BearLegHigh, h1BearLegLow, h1BullLocked, h1BearLocked]
+
+f_setCell(_tbl, _c, _r, _txt, _bg, _tc) =>
+    table.cell(_tbl, _c, _r, _txt, text_color=_tc, bgcolor=_bg)
+
+//====================================================
+// Session tracking
+//====================================================
+
+inAsia   = not na(time(timeframe.period, asiaSession))
+inLondon = not na(time(timeframe.period, londonSession))
+inNY     = not na(time(timeframe.period, nySession))
+
+newAsia   = inAsia and not inAsia[1]
+newLondon = inLondon and not inLondon[1]
+newNY     = inNY and not inNY[1]
+
+//====================================================
+// Track session ranges
+//====================================================
+
+if newAsia
+    asiaHigh := high
+    asiaLow := low
+    asiaHighBar := bar_index
+    asiaLowBar := bar_index
+    lastActiveSession := "Asia"
+else if inAsia
+    if na(asiaHigh) or high > asiaHigh
+        asiaHigh := high
+        asiaHighBar := bar_index
+    if na(asiaLow) or low < asiaLow
+        asiaLow := low
+        asiaLowBar := bar_index
+
+if newLondon
+    londonHigh := high
+    londonLow := low
+    londonHighBar := bar_index
+    londonLowBar := bar_index
+    lastActiveSession := "London"
+else if inLondon
+    if na(londonHigh) or high > londonHigh
+        londonHigh := high
+        londonHighBar := bar_index
+    if na(londonLow) or low < londonLow
+        londonLow := low
+        londonLowBar := bar_index
+
+if newNY
+    nyHigh := high
+    nyLow := low
+    nyHighBar := bar_index
+    nyLowBar := bar_index
+    lastActiveSession := "New York"
+else if inNY
+    if na(nyHigh) or high > nyHigh
+        nyHigh := high
+        nyHighBar := bar_index
+    if na(nyLow) or low < nyLow
+        nyLow := low
+        nyLowBar := bar_index
+
+// The liquidity reference is deliberately frozen to the most
+// recently completed session. This gives the engine ONE high
+// and ONE low to attack instead of constantly moving targets.
+if newLondon and not na(asiaHigh) and not na(asiaLow)
+    structureLiquidityHigh := asiaHigh
+    structureLiquidityLow := asiaLow
+    structureLiquidityHighBar := asiaHighBar
+    structureLiquidityLowBar := asiaLowBar
+
+if newNY and not na(londonHigh) and not na(londonLow)
+    structureLiquidityHigh := londonHigh
+    structureLiquidityLow := londonLow
+    structureLiquidityHighBar := londonHighBar
+    structureLiquidityLowBar := londonLowBar
+
+if newAsia and not na(nyHigh) and not na(nyLow)
+    structureLiquidityHigh := nyHigh
+    structureLiquidityLow := nyLow
+    structureLiquidityHighBar := nyHighBar
+    structureLiquidityLowBar := nyLowBar
+
+[pdHighRequest, pdLowRequest] = request.security(syminfo.tickerid, "D", [high[1], low[1]], barmerge.gaps_off, barmerge.lookahead_off)
+[pwHighRequest, pwLowRequest] = request.security(syminfo.tickerid, "W", [high[1], low[1]], barmerge.gaps_off, barmerge.lookahead_off)
+pdHigh := pdHighRequest
+pdLow  := pdLowRequest
+pwHigh := pwHighRequest
+pwLow  := pwLowRequest
+
+//====================================================
+// Pivot fallback anchors — native chart timeframe.
+// Auto profile adjusts pivot sensitivity when the chart is switched M1/M5/H1.
+// All Fib anchors and projections below use this chart timeframe; M5 execution
+// confirmation remains separately controlled by entryConfirmTF.
+//====================================================
+
+ph = ta.pivothigh(high, effectivePivotLen, effectivePivotLen)
+pl = ta.pivotlow(low, effectivePivotLen, effectivePivotLen)
+
+if not na(ph)
+    lastPivotHigh := ph
+    lastPivotHighBar := bar_index - effectivePivotLen
+
+if not na(pl)
+    lastPivotLow := pl
+    lastPivotLowBar := bar_index - effectivePivotLen
+
+// H1 structural state is evaluated on the H1 feed regardless of the chart timeframe.
+[h1ControlDirection, h1BullImpulseLow, h1BullImpulseHigh, h1BearImpulseHigh, h1BearImpulseLow, h1BullImpulseLocked, h1BearImpulseLocked] = request.security(
+     syminfo.tickerid,
+     "60",
+     f_h1ControlState(),
+     barmerge.gaps_off,
+     barmerge.lookahead_off)
+
+//====================================================
+// EARLY LIQUIDITY -> CHOCH -> LIVE STRUCTURE PROJECTION
+//====================================================
+// A sweep arms a candidate transition. The sweep extreme keeps updating
+// until CHOCH confirms. After confirmation, the Fib impulse endpoint follows
+// new structural extremes; levels therefore update from the active footprint.
+// Opposite sweeps are allowed while a projection is active, but the existing
+// projection is replaced only after the opposite CHOCH confirms.
+
+// Evaluate cross functions on every bar to keep their historical state consistent.
+bool crossedBelowSessionLiquidity = ta.crossunder(low, structureLiquidityLow - structureBreakBuffer)
+bool crossedAboveSessionLiquidity = ta.crossover(high, structureLiquidityHigh + structureBreakBuffer)
+
+bullLiquidityAttack =
+     showStructureEngine and
+     structureUseCompletedSessionLiquidity and
+     not na(structureLiquidityLow) and
+     crossedBelowSessionLiquidity
+
+bearLiquidityAttack =
+     showStructureEngine and
+     structureUseCompletedSessionLiquidity and
+     not na(structureLiquidityHigh) and
+     crossedAboveSessionLiquidity
+
+// Arm bullish transition after sell-side liquidity sweep. Keep the lowest
+// sweep wick as the true origin if price runs the low again before CHOCH.
+if bullLiquidityAttack and not bullLiquidityArmed and not bearLiquidityArmed
+    bullLiquidityArmed := true
+    bearLiquidityArmed := false
+    bullChochPrinted := false
+    bullLiquiditySweepPrice := low
+    bullLiquiditySweepBar := bar_index
+    bullSweepChochLevel := lastPivotHigh
+    structureTransitionStatus := "Sweep Detected — waiting bullish CHOCH"
+else if bullLiquidityArmed and low < bullLiquiditySweepPrice
+    bullLiquiditySweepPrice := low
+    bullLiquiditySweepBar := bar_index
+
+// Arm bearish transition after buy-side liquidity sweep. Keep the highest
+// sweep wick as the true origin until bearish CHOCH confirms.
+if bearLiquidityAttack and not bearLiquidityArmed and not bullLiquidityArmed
+    bearLiquidityArmed := true
+    bullLiquidityArmed := false
+    bearChochPrinted := false
+    bearLiquiditySweepPrice := high
+    bearLiquiditySweepBar := bar_index
+    bearSweepChochLevel := lastPivotLow
+    structureTransitionStatus := "Sweep Detected — waiting bearish CHOCH"
+else if bearLiquidityArmed and high > bearLiquiditySweepPrice
+    bearLiquiditySweepPrice := high
+    bearLiquiditySweepBar := bar_index
+
+// CHOCH must break the last confirmed swing after the latest sweep extreme.
+bullCHOCH =
+     showStructureEngine and
+     bullLiquidityArmed and
+     not bullChochPrinted and
+     not na(bullSweepChochLevel) and
+     not na(bullLiquiditySweepBar) and
+     not bullTradeCycleActive and not bearTradeCycleActive and
+     high > bullSweepChochLevel + structureBreakBuffer and
+     bar_index > bullLiquiditySweepBar
+
+bearCHOCH =
+     showStructureEngine and
+     bearLiquidityArmed and
+     not bearChochPrinted and
+     not na(bearSweepChochLevel) and
+     not na(bearLiquiditySweepBar) and
+     not bullTradeCycleActive and not bearTradeCycleActive and
+     low < bearSweepChochLevel - structureBreakBuffer and
+     bar_index > bearLiquiditySweepBar
+
+if bullCHOCH
+    if not bearTradeCycleActive
+        bearStructureFibLocked := false
+        bearLockedFibStartPrice := na
+        bearLockedFibEndPrice := na
+        bearLockedFibStartBar := na
+        bearLockedFibEndBar := na
+    bullChochPrinted := true
+    bullStructureActive := true
+    bearStructureActive := false
+    bullStructureStartPrice := bullLiquiditySweepPrice
+    bullStructureEndPrice := high
+    bullStructureStartBar := bullLiquiditySweepBar
+    bullStructureEndBar := bar_index
+    bullStructureChochBar := bar_index
+    bullStructureFibLocked := false
+    bullLockedFibStartPrice := na
+    bullLockedFibEndPrice := na
+    bullLockedFibStartBar := na
+    bullLockedFibEndBar := na
+    bullLiquidityArmed := false
+    bearLiquidityArmed := false
+    bullStructureHH := high
+    bullStructureHL := na
+    bearStructureLL := na
+    bearStructureLH := na
+    autoActiveFib := "Buy"
+    structureTransitionStatus := "Bullish CHOCH Confirmed — Fib Updating"
+
+if bearCHOCH
+    if not bullTradeCycleActive
+        bullStructureFibLocked := false
+        bullLockedFibStartPrice := na
+        bullLockedFibEndPrice := na
+        bullLockedFibStartBar := na
+        bullLockedFibEndBar := na
+    bearChochPrinted := true
+    bearStructureActive := true
+    bullStructureActive := false
+    bearStructureStartPrice := bearLiquiditySweepPrice
+    bearStructureEndPrice := low
+    bearStructureStartBar := bearLiquiditySweepBar
+    bearStructureEndBar := bar_index
+    bearStructureChochBar := bar_index
+    bearStructureFibLocked := false
+    bearLockedFibStartPrice := na
+    bearLockedFibEndPrice := na
+    bearLockedFibStartBar := na
+    bearLockedFibEndBar := na
+    bearLiquidityArmed := false
+    bullLiquidityArmed := false
+    bearStructureLL := low
+    bearStructureLH := na
+    bullStructureHH := na
+    bullStructureHL := na
+    autoActiveFib := "Sell"
+    structureTransitionStatus := "Bearish CHOCH Confirmed — Fib Updating"
+
+// Live impulse extension: follow new HH/LL wicks while the leg is valid.
+// This prevents the Fib endpoint from remaining frozen at the CHOCH candle.
+if bullStructureActive and not bullStructureFibLocked and not bullCHOCH and high > bullStructureEndPrice
+    bullStructureEndPrice := high
+    bullStructureEndBar := bar_index
+    bullStructureHH := high
+    bullStructureChochBar := bar_index
+    structureTransitionStatus := "Bullish Impulse Updating — new HH"
+
+if bearStructureActive and not bearStructureFibLocked and not bearCHOCH and low < bearStructureEndPrice
+    bearStructureEndPrice := low
+    bearStructureEndBar := bar_index
+    bearStructureLL := low
+    bearStructureChochBar := bar_index
+    structureTransitionStatus := "Bearish Impulse Updating — new LL"
+
+// Option B: lock only after the latest impulse extreme is confirmed as a native pivot.
+if bullStructureActive and not bullStructureFibLocked and not na(ph) and lastPivotHighBar == bullStructureEndBar and bar_index > bullStructureEndBar
+    bullStructureFibLocked := true
+    bullLockedFibStartPrice := bullStructureStartPrice
+    bullLockedFibEndPrice := bullStructureEndPrice
+    bullLockedFibStartBar := bullStructureStartBar
+    bullLockedFibEndBar := bullStructureEndBar
+    structureTransitionStatus := "Bullish Impulse Confirmed — Fib Locked"
+
+if bearStructureActive and not bearStructureFibLocked and not na(pl) and lastPivotLowBar == bearStructureEndBar and bar_index > bearStructureEndBar
+    bearStructureFibLocked := true
+    bearLockedFibStartPrice := bearStructureStartPrice
+    bearLockedFibEndPrice := bearStructureEndPrice
+    bearLockedFibStartBar := bearStructureStartBar
+    bearLockedFibEndBar := bearStructureEndBar
+    structureTransitionStatus := "Bearish Impulse Confirmed — Fib Locked"
+
+// Track confirmed pullback structure without replacing wick-to-wick anchors.
+if bullStructureActive and not na(pl) and bar_index - effectivePivotLen > bullStructureChochBar
+    bullStructureHL := pl
+
+if bearStructureActive and not na(ph) and bar_index - effectivePivotLen > bearStructureChochBar
+    bearStructureLH := ph
+
+// Unconfirmed sweep candidates also expire, so a missed CHOCH cannot leave
+// the transition engine armed indefinitely.
+bullSweepExpired = bullLiquidityArmed and not na(bullLiquiditySweepBar) and bar_index - bullLiquiditySweepBar > structureInvalidateBars
+bearSweepExpired = bearLiquidityArmed and not na(bearLiquiditySweepBar) and bar_index - bearLiquiditySweepBar > structureInvalidateBars
+
+if bullSweepExpired
+    bullLiquidityArmed := false
+    structureTransitionStatus := "Bullish Sweep Expired — waiting for Sweep"
+
+if bearSweepExpired
+    bearLiquidityArmed := false
+    structureTransitionStatus := "Bearish Sweep Expired — waiting for Sweep"
+
+// Expiry is measured from the last impulse extension, not only initial CHOCH.
+bullStructureExpired =
+     bullStructureActive and
+     not bullStructureFibLocked and
+     not na(bullStructureChochBar) and
+     bar_index - bullStructureChochBar > structureInvalidateBars
+
+bearStructureExpired =
+     bearStructureActive and
+     not bearStructureFibLocked and
+     not na(bearStructureChochBar) and
+     bar_index - bearStructureChochBar > structureInvalidateBars
+
+if bullStructureExpired or (bullStructureActive and not bullTradeCycleActive and not na(bullStructureStartPrice) and low < bullStructureStartPrice)
+    bullStructureActive := false
+    bullStructureFibLocked := false
+    bullLockedFibStartPrice := na
+    bullLockedFibEndPrice := na
+    bullLockedFibStartBar := na
+    bullLockedFibEndBar := na
+    bullStructureHH := na
+    bullStructureHL := na
+    structureTransitionStatus := "Bullish Projection Invalidated — waiting for Sweep"
+
+if bearStructureExpired or (bearStructureActive and not bearTradeCycleActive and not na(bearStructureStartPrice) and high > bearStructureStartPrice)
+    bearStructureActive := false
+    bearStructureFibLocked := false
+    bearLockedFibStartPrice := na
+    bearLockedFibEndPrice := na
+    bearLockedFibStartBar := na
+    bearLockedFibEndBar := na
+    bearStructureLL := na
+    bearStructureLH := na
+    structureTransitionStatus := "Bearish Projection Invalidated — waiting for Sweep"
+
+if not showStructureEngine
+    structureTransitionStatus := "Transition Engine Disabled"
+else if not bullStructureActive and not bearStructureActive and not bullLiquidityArmed and not bearLiquidityArmed and not bullStructureExpired and not bearStructureExpired
+    structureTransitionStatus := "Waiting for Sweep"
+
+//====================================================
+// H1 CONTROLLING STRUCTURE -> ACTIVE FIB HAND-OFF
+// This override runs after the chart-timeframe transition engine.
+// H1 confirmed structure controls the active Fib direction/anchors;
+// M5/M15/M30/H4 OB confirmations remain visible as separate evidence.
+//====================================================
+if h1ControlEnabled and h1ControlDirection == -1 and not na(h1BearImpulseHigh) and not na(h1BearImpulseLow) and h1BearImpulseHigh > h1BearImpulseLow
+    bullStructureActive := false
+    bullStructureFibLocked := false
+    bullLockedFibStartPrice := na
+    bullLockedFibEndPrice := na
+    bullLockedFibStartBar := na
+    bullLockedFibEndBar := na
+    bearStructureActive := true
+    bearStructureStartPrice := h1BearImpulseHigh
+    bearStructureEndPrice := h1BearImpulseLow
+    bearStructureStartBar := bar_index
+    bearStructureEndBar := bar_index
+    bearStructureFibLocked := h1BearImpulseLocked
+    if h1BearImpulseLocked
+        bearLockedFibStartPrice := h1BearImpulseHigh
+        bearLockedFibEndPrice := h1BearImpulseLow
+        bearLockedFibStartBar := bar_index
+        bearLockedFibEndBar := bar_index
+    else
+        bearLockedFibStartPrice := na
+        bearLockedFibEndPrice := na
+        bearLockedFibStartBar := na
+        bearLockedFibEndBar := na
+    autoActiveFib := "Sell"
+    structureTransitionStatus := h1BearImpulseLocked ? "H1 Bearish Structure Confirmed — Fib Locked" : "H1 Bearish Structure Confirmed — Fib Updating"
+
+if h1ControlEnabled and h1ControlDirection == 1 and not na(h1BullImpulseLow) and not na(h1BullImpulseHigh) and h1BullImpulseHigh > h1BullImpulseLow
+    bearStructureActive := false
+    bearStructureFibLocked := false
+    bearLockedFibStartPrice := na
+    bearLockedFibEndPrice := na
+    bearLockedFibStartBar := na
+    bearLockedFibEndBar := na
+    bullStructureActive := true
+    bullStructureStartPrice := h1BullImpulseLow
+    bullStructureEndPrice := h1BullImpulseHigh
+    bullStructureStartBar := bar_index
+    bullStructureEndBar := bar_index
+    bullStructureFibLocked := h1BullImpulseLocked
+    if h1BullImpulseLocked
+        bullLockedFibStartPrice := h1BullImpulseLow
+        bullLockedFibEndPrice := h1BullImpulseHigh
+        bullLockedFibStartBar := bar_index
+        bullLockedFibEndBar := bar_index
+    else
+        bullLockedFibStartPrice := na
+        bullLockedFibEndPrice := na
+        bullLockedFibStartBar := na
+        bullLockedFibEndBar := na
+    autoActiveFib := "Buy"
+    structureTransitionStatus := h1BullImpulseLocked ? "H1 Bullish Structure Confirmed — Fib Locked" : "H1 Bullish Structure Confirmed — Fib Updating"
+
+//====================================================
+// AUTO CURRENT SESSION ANCHOR SELECTION
+//
+// During Asia:
+//     BUY  = Asia Low -> Asia High
+//     SELL = Asia High -> Asia Low
+//
+// During London:
+//     BUY  = London Low -> London High
+//     SELL = London High -> London Low
+//
+// During New York:
+//     BUY  = NY Low -> NY High
+//     SELL = NY High -> NY Low
+//
+// Outside the three defined sessions:
+//     retain the last active session.
+//
+// This prevents automation from losing its Fib anchors
+// between session windows.
+//====================================================
+
+autoBuyStartAnchor =
+     lastActiveSession == "Asia" ? "Asia Low" :
+     lastActiveSession == "London" ? "London Low" :
+     lastActiveSession == "New York" ? "New York Low" :
+     "Asia Low"
+
+autoBuyEndAnchor =
+     lastActiveSession == "Asia" ? "Asia High" :
+     lastActiveSession == "London" ? "London High" :
+     lastActiveSession == "New York" ? "New York High" :
+     "Asia High"
+
+autoSellStartAnchor =
+     lastActiveSession == "Asia" ? "Asia High" :
+     lastActiveSession == "London" ? "London High" :
+     lastActiveSession == "New York" ? "New York High" :
+     "Asia High"
+
+autoSellEndAnchor =
+     lastActiveSession == "Asia" ? "Asia Low" :
+     lastActiveSession == "London" ? "London Low" :
+     lastActiveSession == "New York" ? "New York Low" :
+     "Asia Low"
+
+//====================================================
+// Active anchors
+//====================================================
+
+activeBuyStartAnchor =
+     sessionSelectionMode == "Auto Current Session"
+     ? autoBuyStartAnchor
+     : buyStartAnchor
+
+activeBuyEndAnchor =
+     sessionSelectionMode == "Auto Current Session"
+     ? autoBuyEndAnchor
+     : buyEndAnchor
+
+activeSellStartAnchor =
+     sessionSelectionMode == "Auto Current Session"
+     ? autoSellStartAnchor
+     : sellStartAnchor
+
+activeSellEndAnchor =
+     sessionSelectionMode == "Auto Current Session"
+     ? autoSellEndAnchor
+     : sellEndAnchor
+
+//====================================================
+// Selected anchors and manual price override
+//====================================================
+
+buyStartPriceAuto = f_srcPrice(activeBuyStartAnchor)
+buyStartBarAuto   = f_srcBar(activeBuyStartAnchor)
+
+buyEndPriceAuto = f_srcPrice(activeBuyEndAnchor)
+buyEndBarAuto   = f_srcBar(activeBuyEndAnchor)
+
+sellStartPriceAuto = f_srcPrice(activeSellStartAnchor)
+sellStartBarAuto   = f_srcBar(activeSellStartAnchor)
+
+sellEndPriceAuto = f_srcPrice(activeSellEndAnchor)
+sellEndBarAuto   = f_srcBar(activeSellEndAnchor)
+
+buyStartPrice = f_price(useManualBuyStartPrice, manualBuyStartPrice, buyStartPriceAuto)
+buyEndPrice   = f_price(useManualBuyEndPrice, manualBuyEndPrice, buyEndPriceAuto)
+
+buyStartBar = buyStartBarAuto
+buyEndBar   = buyEndBarAuto
+
+sellStartPrice = f_price(useManualSellStartPrice, manualSellStartPrice, sellStartPriceAuto)
+sellEndPrice   = f_price(useManualSellEndPrice, manualSellEndPrice, sellEndPriceAuto)
+
+sellStartBar = sellStartBarAuto
+sellEndBar   = sellEndBarAuto
+
+//====================================================
+// ACTIVE FIB VISUAL SELECTION
+// Only the selected Fib is rendered on the chart.
+// This does NOT change the underlying Buy/Sell calculations,
+// confirmation engine, strategy orders, TP/SL or webhooks.
+//====================================================
+
+//====================================================
+// ACTIVE FIB AUTO DIRECTION
+// Auto follows the latest confirmed structural transition.
+// Manual Buy/Sell selections override Auto.
+//====================================================
+showBuy =
+     activeFib == "Buy" or
+     (activeFib == "Auto" and autoActiveFib == "Buy")
+
+showSell =
+     activeFib == "Sell" or
+     (activeFib == "Auto" and autoActiveFib == "Sell")
+
+buyReady =
+     bullStructureActive
+     ? not na(bullStructureStartPrice) and not na(bullStructureEndPrice) and math.abs(bullStructureStartPrice - bullStructureEndPrice) > syminfo.mintick
+     : not na(buyStartPrice) and not na(buyEndPrice) and not na(buyStartBar) and not na(buyEndBar) and math.abs(buyStartPrice - buyEndPrice) > syminfo.mintick
+
+sellReady =
+     bearStructureActive
+     ? not na(bearStructureStartPrice) and not na(bearStructureEndPrice) and math.abs(bearStructureStartPrice - bearStructureEndPrice) > syminfo.mintick
+     : not na(sellStartPrice) and not na(sellEndPrice) and not na(sellStartBar) and not na(sellEndBar) and math.abs(sellStartPrice - sellEndPrice) > syminfo.mintick
+
+//====================================================
+// Persistent object storage
+//====================================================
+
+var float[] fibPcts = array.new_float()
+var string[] fibTxts = array.new_string()
+
+var float[] tpPcts = array.new_float()
+var string[] tpTxts = array.new_string()
+
+var line[] buyFibLines = array.new_line()
+var label[] buyFibLabs = array.new_label()
+
+var line[] buyTpLines = array.new_line()
+var label[] buyTpLabs = array.new_label()
+
+var line[] sellFibLines = array.new_line()
+var label[] sellFibLabs = array.new_label()
+
+var line[] sellTpLines = array.new_line()
+var label[] sellTpLabs = array.new_label()
+
+var box buyMainBox = na
+var box buyEntryBox = na
+
+var box sellMainBox = na
+var box sellEntryBox = na
+
+var label buyFlipMark = na
+var label sellFlipMark = na
+
+var line buyBreakLine = na
+var label buyBreakLab = na
+var label buyReversalLab = na
+
+var line sellBreakLine = na
+var label sellBreakLab = na
+var label sellReversalLab = na
+
+// Level Designer dedicated target/stop objects.
+// TP1 is integrated into the master Fib ladder at 38.2%;
+// only TP4, FINAL TP and Stop Loss require dedicated objects.
+var line buyTp4Line = na
+var label buyTp4Lab = na
+var line buyFinalTpLine = na
+var label buyFinalTpLab = na
+var line buyStopLine = na
+var label buyStopLab = na
+
+var line sellTp4Line = na
+var label sellTp4Lab = na
+var line sellFinalTpLine = na
+var label sellFinalTpLab = na
+var line sellStopLine = na
+var label sellStopLab = na
+
+// Single compact dashboard: Strategy Performance only.
+var table performanceInfo = table.new(position.top_right, 2, 25, border_width=1)
+
+if barstate.isfirst
+
+    array.push(fibPcts, 0.0)
+    array.push(fibPcts, 23.6)
+    array.push(fibPcts, 38.2)
+    array.push(fibPcts, 50.0)
+    array.push(fibPcts, 61.8)
+    array.push(fibPcts, 68.1)
+    array.push(fibPcts, 78.6)
+    array.push(fibPcts, 88.0)
+    array.push(fibPcts, 100.0)
+
+    array.push(fibTxts, "0.0%")
+    array.push(fibTxts, "23.6%")
+    array.push(fibTxts, "38.2%")
+    array.push(fibTxts, "50.0%")
+    array.push(fibTxts, "61.8%")
+    array.push(fibTxts, "68.1%")
+    array.push(fibTxts, "78.6%")
+    array.push(fibTxts, "88.0%")
+    array.push(fibTxts, "100.0%")
+
+    array.push(tpPcts, 38.2)
+    array.push(tpPcts, 0.0)
+    array.push(tpPcts, -23.6)
+
+    array.push(tpTxts, "TP1")
+    array.push(tpTxts, "TP2")
+    array.push(tpTxts, "TP3")
+    array.push(tpTxts, "TP4")
+    array.push(tpTxts, "TP5")
+
+    for _ = 0 to 8
+        array.push(buyFibLines, na)
+        array.push(buyFibLabs, na)
+        array.push(sellFibLines, na)
+        array.push(sellFibLabs, na)
+
+    for _ = 0 to 4
+        array.push(buyTpLines, na)
+        array.push(buyTpLabs, na)
+        array.push(sellTpLines, na)
+        array.push(sellTpLabs, na)
+
+//====================================================
+// Layout — CLEAN RIGHT-SIDE LADDER
+// Visual-only change: compact dotted horizontal levels
+// matching the requested reference appearance.
+//====================================================
+
+buyFibLabelXOffset = 4
+sellFibLabelXOffset = 4
+
+buyTpColumnGap = 6
+sellTpColumnGap = 6
+
+tpLineLength = 8
+
+ladderTagGap = 2
+ladderLineWidth = 1
+ladderLineStyle = line.style_dotted
+
+buyFibVisualColor = color.blue
+sellFibVisualColor = color.red
+
+f_levelTextColor(_kind) =>
+    _kind == "BUY_FIB" ? buyFibVisualColor :
+     _kind == "SELL_FIB" ? sellFibVisualColor :
+     tpColor
+
+f_drawLadderLevel(_oldLine, _oldLabel, _x1, _y, _x2, _labelX, _txt, _lineColor, _labelColor, _showLabel) =>
+    if not na(_oldLine)
+        line.delete(_oldLine)
+    if not na(_oldLabel)
+        label.delete(_oldLabel)
+    _newLine = line.new(_x1, _y, _x2, _y, xloc=xloc.bar_index, extend=extend.none, color=_lineColor, width=ladderLineWidth, style=ladderLineStyle)
+    _newLabel = _showLabel ? label.new(_labelX, _y, _txt, xloc=xloc.bar_index, style=label.style_label_left, color=_labelColor, textcolor=color.white, size=size.small) : na
+    [_newLine, _newLabel]
+
+//====================================================
+// SILVER FLOW + NORMALISED CONFLUENCE ENGINE
+// Independent components; no duplicate midpoint/flip credit.
+// Missing source data is excluded from the denominator and
+// the remaining available positive weights are normalised to 100.
+// M5 displacement remains a hard entry gate, not a score term.
+//====================================================
+
+[silverClose, silverVol, silverMa, silverLastPivotHigh, silverPreviousPivotHigh, silverLastPivotLow, silverPreviousPivotLow] = request.security(
+     silverSymbol,
+     timeframe.period,
+     [
+         close,
+         volume,
+         silverMaType == "EMA" ? ta.ema(close, silverMaLen) : ta.sma(close, silverMaLen),
+         ta.valuewhen(not na(ta.pivothigh(high, silverStructurePivotLen, silverStructurePivotLen)), ta.pivothigh(high, silverStructurePivotLen, silverStructurePivotLen), 0),
+         ta.valuewhen(not na(ta.pivothigh(high, silverStructurePivotLen, silverStructurePivotLen)), ta.pivothigh(high, silverStructurePivotLen, silverStructurePivotLen), 1),
+         ta.valuewhen(not na(ta.pivotlow(low, silverStructurePivotLen, silverStructurePivotLen)), ta.pivotlow(low, silverStructurePivotLen, silverStructurePivotLen), 0),
+         ta.valuewhen(not na(ta.pivotlow(low, silverStructurePivotLen, silverStructurePivotLen)), ta.pivotlow(low, silverStructurePivotLen, silverStructurePivotLen), 1)
+     ],
+     barmerge.gaps_off,
+     barmerge.lookahead_off)
+
+silverVolSma = ta.sma(silverVol, 20)
+
+silverFalling = not na(silverClose) and not na(silverClose[1]) and silverClose < silverClose[1]
+silverRising = not na(silverClose) and not na(silverClose[1]) and silverClose > silverClose[1]
+
+silverMaFalling = not na(silverMa) and not na(silverMa[1]) and silverMa < silverMa[1]
+silverMaRising = not na(silverMa) and not na(silverMa[1]) and silverMa > silverMa[1]
+
+silverVolSpike =
+     not na(silverVol) and
+     not na(silverVolSma) and
+     silverVolSma > 0 and
+     silverVol > silverVolSma * 1.5
+
+// Structure agreement is measured on Silver itself.
+// Bull = higher low followed by a break above the latest confirmed swing high.
+// Bear = lower high followed by a break below the latest confirmed swing low.
+silverBullStructure =
+     not na(silverLastPivotHigh) and
+     not na(silverLastPivotLow) and
+     not na(silverPreviousPivotLow) and
+     silverLastPivotLow > silverPreviousPivotLow and
+     silverClose > silverLastPivotHigh
+
+silverBearStructure =
+     not na(silverLastPivotLow) and
+     not na(silverLastPivotHigh) and
+     not na(silverPreviousPivotHigh) and
+     silverLastPivotHigh < silverPreviousPivotHigh and
+     silverClose < silverLastPivotLow
+
+silverAboveMa = not na(silverClose) and not na(silverMa) and silverClose > silverMa
+silverBelowMa = not na(silverClose) and not na(silverMa) and silverClose < silverMa
+silverAtMa =
+     not na(silverClose) and
+     not na(silverMa) and
+     silverMa != 0 and
+     math.abs(silverClose - silverMa) / math.abs(silverMa) * 100 <= silverMaTouch
+
+// The MA contribution is based on MA slope, not close-vs-MA position.
+// A pullback touching/crossing the MA is therefore neutral, not a veto.
+silverBuyFlow = silverFalling
+silverSellFlow = silverRising
+silverBuyTrend = silverMaFalling
+silverSellTrend = silverMaRising
+silverBuyVolume = silverVolSpike and silverFalling
+silverSellVolume = silverVolSpike and silverRising
+
+pdhSweep = not na(pdHigh) and high > pdHigh and close < pdHigh
+pdlSweep = not na(pdLow) and low < pdLow and close > pdLow
+pwhSweep = not na(pwHigh) and high > pwHigh and close < pwHigh
+pwlSweep = not na(pwLow) and low < pwLow and close > pwLow
+
+// Preserve the existing Flip state used by the institutional-order sequence.
+// It is no longer counted as a separate confluence component.
+buyMidPanel =
+     buyReady
+     ? f_midLevel(math.max(buyStartPrice, buyEndPrice), math.min(buyStartPrice, buyEndPrice))
+     : na
+
+sellMidPanel =
+     sellReady
+     ? f_midLevel(math.max(sellStartPrice, sellEndPrice), math.min(sellStartPrice, sellEndPrice))
+     : na
+
+buyFlipActive =
+     buyReady and
+     not na(buyMidPanel) and
+     close >= buyMidPanel
+
+sellFlipActive =
+     sellReady and
+     not na(sellMidPanel) and
+     close <= sellMidPanel
+
+// Build score Fib levels from the SAME active impulse anchors used by entries:
+// structural sweep/CHOCH anchors take priority over session anchors.
+scoreBuyStart = bullStructureFibLocked ? bullLockedFibStartPrice : bullStructureActive ? bullStructureStartPrice : buyStartPrice
+scoreBuyEnd = bullStructureFibLocked ? bullLockedFibEndPrice : bullStructureActive ? bullStructureEndPrice : buyEndPrice
+scoreSellStart = bearStructureFibLocked ? bearLockedFibStartPrice : bearStructureActive ? bearStructureStartPrice : sellStartPrice
+scoreSellEnd = bearStructureFibLocked ? bearLockedFibEndPrice : bearStructureActive ? bearStructureEndPrice : sellEndPrice
+
+scoreBuyFibReady =
+     not na(scoreBuyStart) and not na(scoreBuyEnd) and
+     math.abs(scoreBuyStart - scoreBuyEnd) > syminfo.mintick
+scoreSellFibReady =
+     not na(scoreSellStart) and not na(scoreSellEnd) and
+     math.abs(scoreSellStart - scoreSellEnd) > syminfo.mintick
+
+scoreBuyFib68 = scoreBuyFibReady ? f_buyLevel(math.max(scoreBuyStart, scoreBuyEnd), math.min(scoreBuyStart, scoreBuyEnd), 68.1) : na
+scoreBuyFib88 = scoreBuyFibReady ? f_buyLevel(math.max(scoreBuyStart, scoreBuyEnd), math.min(scoreBuyStart, scoreBuyEnd), 88.0) : na
+scoreSellFib68 = scoreSellFibReady ? f_sellLevel(math.max(scoreSellStart, scoreSellEnd), math.min(scoreSellStart, scoreSellEnd), 68.1) : na
+scoreSellFib88 = scoreSellFibReady ? f_sellLevel(math.max(scoreSellStart, scoreSellEnd), math.min(scoreSellStart, scoreSellEnd), 88.0) : na
+
+// Fib location is one component only; the former duplicate 20+20 midpoint
+// awards have been replaced by one 25-point structural Fib-location vote.
+buyFibLocation =
+     scoreBuyFibReady and
+     not na(scoreBuyFib68) and not na(scoreBuyFib88) and
+     low <= scoreBuyFib68 and close >= scoreBuyFib88
+
+sellFibLocation =
+     scoreSellFibReady and
+     not na(scoreSellFib68) and not na(scoreSellFib88) and
+     high >= scoreSellFib68 and close <= scoreSellFib88
+
+buyLiquiditySweep = pdlSweep or pwlSweep
+sellLiquiditySweep = pdhSweep or pwhSweep
+
+// Per-side availability: unavailable data is removed from the denominator,
+// then the available positive score is rescaled to a 0-100 basis.
+buyFibAvailable = scoreBuyFibReady and (not h1ControlEnabled or h1ControlDirection != -1)
+sellFibAvailable = scoreSellFibReady and (not h1ControlEnabled or h1ControlDirection != 1)
+buyStructureAvailable = showStructureEngine
+sellStructureAvailable = showStructureEngine
+buyLiquidityAvailable = not na(pdLow) or not na(pwLow)
+sellLiquidityAvailable = not na(pdHigh) or not na(pwHigh)
+buyFlowAvailable = not na(silverClose) and not na(silverClose[1])
+sellFlowAvailable = buyFlowAvailable
+buyTrendAvailable = not na(silverMa) and not na(silverMa[1])
+sellTrendAvailable = buyTrendAvailable
+buySilverStructureAvailable = not na(silverLastPivotHigh) and not na(silverLastPivotLow) and not na(silverPreviousPivotLow)
+sellSilverStructureAvailable = not na(silverLastPivotLow) and not na(silverLastPivotHigh) and not na(silverPreviousPivotHigh)
+buyVolumeAvailable = not na(silverVol) and not na(silverVolSma) and silverVolSma > 0
+sellVolumeAvailable = buyVolumeAvailable
+
+buyAvailableWeight =
+     (buyFibAvailable ? 25 : 0) +
+     (buyStructureAvailable ? 20 : 0) +
+     (buyLiquidityAvailable ? 15 : 0) +
+     (buyFlowAvailable ? 15 : 0) +
+     (buySilverStructureAvailable ? 10 : 0) +
+     (buyTrendAvailable ? 10 : 0) +
+     (buyVolumeAvailable ? 5 : 0)
+
+sellAvailableWeight =
+     (sellFibAvailable ? 25 : 0) +
+     (sellStructureAvailable ? 20 : 0) +
+     (sellLiquidityAvailable ? 15 : 0) +
+     (sellFlowAvailable ? 15 : 0) +
+     (sellSilverStructureAvailable ? 10 : 0) +
+     (sellTrendAvailable ? 10 : 0) +
+     (sellVolumeAvailable ? 5 : 0)
+
+buyRawScore =
+     (buyFibAvailable and buyFibLocation ? 25 : 0) +
+     (buyStructureAvailable and bullStructureActive ? 20 : 0) +
+     (buyLiquidityAvailable and buyLiquiditySweep ? 15 : 0) +
+     (buyFlowAvailable and silverBuyFlow ? 15 : 0) +
+     (buySilverStructureAvailable and silverBullStructure ? 10 : 0) +
+     (buyTrendAvailable and silverBuyTrend ? 10 : 0) +
+     (buyVolumeAvailable and silverBuyVolume ? 5 : 0)
+
+sellRawScore =
+     (sellFibAvailable and sellFibLocation ? 25 : 0) +
+     (sellStructureAvailable and bearStructureActive ? 20 : 0) +
+     (sellLiquidityAvailable and sellLiquiditySweep ? 15 : 0) +
+     (sellFlowAvailable and silverSellFlow ? 15 : 0) +
+     (sellSilverStructureAvailable and silverBearStructure ? 10 : 0) +
+     (sellTrendAvailable and silverSellTrend ? 10 : 0) +
+     (sellVolumeAvailable and silverSellVolume ? 5 : 0)
+
+// Strong opposing Silver flow is penalised; a neutral/at-MA reading is not.
+buyFlowContradiction = buyFlowAvailable and buyTrendAvailable and silverRising and silverMaRising
+sellFlowContradiction = sellFlowAvailable and sellTrendAvailable and silverFalling and silverMaFalling
+
+buyNormalisedScore = buyAvailableWeight > 0 ? buyRawScore / buyAvailableWeight * 100.0 : 0.0
+sellNormalisedScore = sellAvailableWeight > 0 ? sellRawScore / sellAvailableWeight * 100.0 : 0.0
+
+buyConfluence = int(math.round(math.max(0.0, math.min(100.0, buyNormalisedScore - (buyFlowContradiction ? 15.0 : 0.0)))))
+sellConfluence = int(math.round(math.max(0.0, math.min(100.0, sellNormalisedScore - (sellFlowContradiction ? 15.0 : 0.0)))))
+
+biasTxt = buyConfluence >= sellConfluence ? "STRONG BUY" : "STRONG SELL"
+biasCol = buyConfluence >= sellConfluence ? buyColor : sellColor
+scoreVal = math.max(buyConfluence, sellConfluence)
+
+//====================================================
+// AGREED ENTRY ENGINE
+// Institutional Order -> Pullback -> Retest ->
+// Confirmation -> M5 -> Entry
+//====================================================
+
+[m5EntryOpen, m5EntryHigh, m5EntryLow, m5EntryClose, m5EntryPrevHigh, m5EntryPrevLow, m5EntryATR] = request.security(
+     syminfo.tickerid,
+     entryConfirmTF,
+     [open, high, low, close, high[1], low[1], ta.atr(entryAtrLength)],
+     barmerge.gaps_off,
+     barmerge.lookahead_off)
+
+m5BullEntryDisplacement =
+     m5EntryClose > m5EntryOpen and
+     (m5EntryClose - m5EntryOpen) >= m5EntryATR * entryDisplacementATR and
+     m5EntryClose > m5EntryPrevHigh
+
+m5BearEntryDisplacement =
+     m5EntryClose < m5EntryOpen and
+     (m5EntryOpen - m5EntryClose) >= m5EntryATR * entryDisplacementATR and
+     m5EntryClose < m5EntryPrevLow
+
+//====================================================
+// Fib Entry Prices — WICK TO WICK
+// Structure impulse takes priority after CHOCH.
+// Before that event, the existing session Fib remains intact.
+// Session anchors are actual session HIGH/LOW wick extremes.
+// Structure anchors are the H1 controlling impulse HIGH/LOW wicks when enabled.
+// The 68.1%, 78.6% and 88.0% levels are LOCATION/ENTRY LEVELS,
+// not confirmations. Existing confirmation logic below is unchanged.
+//====================================================
+
+activeBuyFibStartPrice = bullStructureFibLocked ? bullLockedFibStartPrice : bullStructureActive ? bullStructureStartPrice : buyStartPrice
+activeBuyFibEndPrice   = bullStructureFibLocked ? bullLockedFibEndPrice : bullStructureActive ? bullStructureEndPrice : buyEndPrice
+activeSellFibStartPrice = bearStructureFibLocked ? bearLockedFibStartPrice : bearStructureActive ? bearStructureStartPrice : sellStartPrice
+activeSellFibEndPrice   = bearStructureFibLocked ? bearLockedFibEndPrice : bearStructureActive ? bearStructureEndPrice : sellEndPrice
+
+activeBuyFibReady =
+     not na(activeBuyFibStartPrice) and
+     not na(activeBuyFibEndPrice) and
+     math.abs(activeBuyFibStartPrice - activeBuyFibEndPrice) > syminfo.mintick
+
+activeSellFibReady =
+     not na(activeSellFibStartPrice) and
+     not na(activeSellFibEndPrice) and
+     math.abs(activeSellFibStartPrice - activeSellFibEndPrice) > syminfo.mintick
+
+buyFib61 =
+     activeBuyFibReady
+     ? f_buyLevel(
+         math.max(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         math.min(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         fibEarlyObservation)
+     : na
+
+buyFib68 =
+     activeBuyFibReady
+     ? f_buyLevel(
+         math.max(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         math.min(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         fibEntryPreferred)
+     : na
+
+buyFib78 =
+     activeBuyFibReady
+     ? f_buyLevel(
+         math.max(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         math.min(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         fibEntrySecond)
+     : na
+
+buyFib88 =
+     activeBuyFibReady
+     ? f_buyLevel(
+         math.max(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         math.min(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         fibEntryLast)
+     : na
+
+buyFib125 =
+     activeBuyFibReady
+     ? f_buyLevel(
+         math.max(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         math.min(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         fibStop)
+     : na
+
+buyTp1Fib =
+     activeBuyFibReady
+     ? f_buyLevel(
+         math.max(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         math.min(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         tp1Fib)
+     : na
+
+buyTp2Fib =
+     activeBuyFibReady
+     ? f_buyLevel(
+         math.max(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         math.min(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         tp2Fib)
+     : na
+
+buyTp3Fib =
+     activeBuyFibReady
+     ? f_buyLevel(
+         math.max(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         math.min(activeBuyFibStartPrice, activeBuyFibEndPrice),
+         tp3Fib)
+     : na
+
+sellFib61 =
+     activeSellFibReady
+     ? f_sellLevel(
+         math.max(activeSellFibStartPrice, activeSellFibEndPrice),
+         math.min(activeSellFibStartPrice, activeSellFibEndPrice),
+         fibEarlyObservation)
+     : na
+
+sellFib68 =
+     activeSellFibReady
+     ? f_sellLevel(
+         math.max(activeSellFibStartPrice, activeSellFibEndPrice),
+         math.min(activeSellFibStartPrice, activeSellFibEndPrice),
+         fibEntryPreferred)
+     : na
+
+sellFib78 =
+     activeSellFibReady
+     ? f_sellLevel(
+         math.max(activeSellFibStartPrice, activeSellFibEndPrice),
+         math.min(activeSellFibStartPrice, activeSellFibEndPrice),
+         fibEntrySecond)
+     : na
+
+sellFib88 =
+     activeSellFibReady
+     ? f_sellLevel(
+         math.max(activeSellFibStartPrice, activeSellFibEndPrice),
+         math.min(activeSellFibStartPrice, activeSellFibEndPrice),
+         fibEntryLast)
+     : na
+
+sellFib125 =
+     activeSellFibReady
+     ? f_sellLevel(
+         math.max(activeSellFibStartPrice, activeSellFibEndPrice),
+         math.min(activeSellFibStartPrice, activeSellFibEndPrice),
+         fibStop)
+     : na
+
+sellTp1Fib =
+     activeSellFibReady
+     ? f_sellLevel(
+         math.max(activeSellFibStartPrice, activeSellFibEndPrice),
+         math.min(activeSellFibStartPrice, activeSellFibEndPrice),
+         tp1Fib)
+     : na
+
+sellTp2Fib =
+     activeSellFibReady
+     ? f_sellLevel(
+         math.max(activeSellFibStartPrice, activeSellFibEndPrice),
+         math.min(activeSellFibStartPrice, activeSellFibEndPrice),
+         tp2Fib)
+     : na
+
+sellTp3Fib =
+     activeSellFibReady
+     ? f_sellLevel(
+         math.max(activeSellFibStartPrice, activeSellFibEndPrice),
+         math.min(activeSellFibStartPrice, activeSellFibEndPrice),
+         tp3Fib)
+     : na
+
+// Display-only projection of the complete TP ladder before
+// final confirmation. The actual strategy TP4/TP5 remain
+// the existing confirmed-entry values.
+projectedBuyEntry = activeBuyFibReady ? f_buyLevel(math.max(activeBuyFibStartPrice, activeBuyFibEndPrice), math.min(activeBuyFibStartPrice, activeBuyFibEndPrice), fibEntryPreferred) : na
+projectedSellEntry = activeSellFibReady ? f_sellLevel(math.max(activeSellFibStartPrice, activeSellFibEndPrice), math.min(activeSellFibStartPrice, activeSellFibEndPrice), fibEntryPreferred) : na
+projectedBuyTP4 = not na(projectedBuyEntry) ? projectedBuyEntry * (1.0 + tp4EntryPct / 100.0) : na
+projectedBuyTP5 = not na(projectedBuyEntry) ? projectedBuyEntry * (1.0 + finalTpEntryPct / 100.0) : na
+projectedSellTP4 = not na(projectedSellEntry) ? projectedSellEntry * (1.0 - tp4EntryPct / 100.0) : na
+projectedSellTP5 = not na(projectedSellEntry) ? projectedSellEntry * (1.0 - finalTpEntryPct / 100.0) : na
+
+//====================================================
+// VISIBLE ACTIVE FIB LEVELS + ENTRY LEVELS + TP LADDER
+// Plot-based levels stay visible without repeatedly creating line objects.
+// Auto shows the currently selected direction; Buy/Sell can be forced in inputs.
+//====================================================
+float activePlotFib61 = showBuy ? buyFib61 : showSell ? sellFib61 : na
+float activePlotFib68 = showBuy ? buyFib68 : showSell ? sellFib68 : na
+float activePlotFib78 = showBuy ? buyFib78 : showSell ? sellFib78 : na
+float activePlotFib88 = showBuy ? buyFib88 : showSell ? sellFib88 : na
+float activePlotFib125 = showBuy ? buyFib125 : showSell ? sellFib125 : na
+float activePlotTP1 = showBuy ? buyTp1Fib : showSell ? sellTp1Fib : na
+float activePlotTP2 = showBuy ? buyTp2Fib : showSell ? sellTp2Fib : na
+float activePlotTP3 = showBuy ? buyTp3Fib : showSell ? sellTp3Fib : na
+float activePlotTP4 = showBuy ? projectedBuyTP4 : showSell ? projectedSellTP4 : na
+float activePlotTP5 = showBuy ? projectedBuyTP5 : showSell ? projectedSellTP5 : na
+plot(showFibLevels ? activePlotFib61 : na, "Fib 61.8 Observation", color=color.new(color.gray, 5), linewidth=1, style=plot.style_linebr)
+plot(showFibLevels ? activePlotFib68 : na, "Fib 68.1 Preferred Entry", color=color.yellow, linewidth=2, style=plot.style_linebr)
+plot(showFibLevels ? activePlotFib78 : na, "Fib 78.6 Second Entry", color=color.orange, linewidth=2, style=plot.style_linebr)
+plot(showFibLevels ? activePlotFib88 : na, "Fib 88.0 Final Entry", color=color.red, linewidth=2, style=plot.style_linebr)
+plot(showFibLevels ? activePlotFib125 : na, "Fib 125 Stop Reference", color=color.new(color.red, 20), linewidth=1, style=plot.style_linebr)
+plot(showTPLevels ? activePlotTP1 : na, "TP1 38.2%", color=color.lime, linewidth=1, style=plot.style_linebr)
+plot(showTPLevels ? activePlotTP2 : na, "TP2 0%", color=color.new(color.lime, 10), linewidth=1, style=plot.style_linebr)
+plot(showTPLevels ? activePlotTP3 : na, "TP3 -23.6%", color=color.new(color.green, 5), linewidth=1, style=plot.style_linebr)
+plot(showTPLevels ? activePlotTP4 : na, "TP4 +1.50%", color=color.new(color.aqua, 0), linewidth=1, style=plot.style_linebr)
+plot(showTPLevels ? activePlotTP5 : na, "TP5 +1.81% Final", color=color.new(color.blue, 0), linewidth=2, style=plot.style_linebr)
+
+//===================================================
+// TARGET LIQUIDITY + TARGET ORDER BLOCK ENGINE
+// Reference implementation based on the supplied
+// "VaultTrades | Higher Liquidity Sweep & Reversal | All Sessions"
+// indicator.
+//
+// HIGH-SIDE sequence:
+//     sweep high -> next higher liquidity target -> bearish OB above target
+//
+// LOW-SIDE sequence:
+//     sweep low  -> next lower liquidity target -> bullish OB below target
+//
+// This module is ONLY a reference for SL placement and optional
+// OB visualization. It does NOT modify the existing entry
+// confirmation sequence.
+//====================================================
+
+targetInAsia =
+     not na(time(timeframe.period, targetOBAsianSession, targetOBTimezone))
+
+targetInLondon =
+     not na(time(timeframe.period, targetOBLondonSession, targetOBTimezone))
+
+targetInNewYork =
+     not na(time(timeframe.period, targetOBNewYorkSession, targetOBTimezone))
+
+targetSessionId =
+     targetInAsia ? 1 :
+     targetInLondon ? 2 :
+     targetInNewYork ? 3 :
+     0
+
+targetNewSession =
+     targetSessionId != 0 and
+     targetSessionId != nz(targetSessionId[1], 0)
+
+var float targetActiveSessionHigh = na
+var float targetActiveSessionLow = na
+var int targetActiveSessionId = 0
+
+var float targetPreviousSessionHigh = na
+var float targetPreviousSessionLow = na
+var int targetPreviousSessionId = 0
+
+if targetNewSession
+    if not na(targetActiveSessionHigh) and
+       not na(targetActiveSessionLow) and
+       targetActiveSessionId != 0
+        targetPreviousSessionHigh := targetActiveSessionHigh
+        targetPreviousSessionLow := targetActiveSessionLow
+        targetPreviousSessionId := targetActiveSessionId
+
+    targetActiveSessionHigh := high
+    targetActiveSessionLow := low
+    targetActiveSessionId := targetSessionId
+else if targetSessionId != 0
+    targetActiveSessionHigh := math.max(nz(targetActiveSessionHigh, high), high)
+    targetActiveSessionLow := math.min(nz(targetActiveSessionLow, low), low)
+
+//----------------------------------------------------
+// Confirmed external liquidity, matching the reference
+// indicator's pivot-based target selection.
+//----------------------------------------------------
+
+targetPivotHigh =
+     ta.pivothigh(
+         high,
+         targetOBSwingLen,
+         targetOBSwingLen)
+
+targetPivotLow =
+     ta.pivotlow(
+         low,
+         targetOBSwingLen,
+         targetOBSwingLen)
+
+var float[] targetLiquidityHighs = array.new_float()
+var int[] targetLiquidityHighBars = array.new_int()
+var float[] targetLiquidityLows = array.new_float()
+var int[] targetLiquidityLowBars = array.new_int()
+// Cached nearest liquidity state is declared before pivot-store eviction logic.
+var float targetHigherLiquidity = na
+var int targetHigherLiquidityBar = na
+var float targetLowerLiquidity = na
+var int targetLowerLiquidityBar = na
+var float _lastSessionHighForCache = na
+var float _lastSessionLowForCache = na
+
+if not na(targetPivotHigh)
+    array.unshift(targetLiquidityHighs, targetPivotHigh)
+    array.unshift(targetLiquidityHighBars, bar_index - targetOBSwingLen)
+
+    if array.size(targetLiquidityHighs) > targetOBMaxLiquidityLevels
+        float _removedHigh = array.pop(targetLiquidityHighs)
+        array.pop(targetLiquidityHighBars)
+        if not na(targetHigherLiquidity) and _removedHigh == targetHigherLiquidity
+            targetHigherLiquidity := na
+            targetHigherLiquidityBar := na
+
+if not na(targetPivotLow)
+    array.unshift(targetLiquidityLows, targetPivotLow)
+    array.unshift(targetLiquidityLowBars, bar_index - targetOBSwingLen)
+
+    if array.size(targetLiquidityLows) > targetOBMaxLiquidityLevels
+        float _removedLow = array.pop(targetLiquidityLows)
+        array.pop(targetLiquidityLowBars)
+        if not na(targetLowerLiquidity) and _removedLow == targetLowerLiquidity
+            targetLowerLiquidity := na
+            targetLowerLiquidityBar := na
+
+//----------------------------------------------------
+// Cached nearest confirmed liquidity selection.
+// The original implementation scanned every stored pivot on every bar.
+// This version rescans only when the cached level is consumed, the
+// completed-session reference changes, or a new pivot can improve it.
+// The full pivot store and nearest-level selection rules are preserved.
+//----------------------------------------------------
+bool _sessionHighChanged = targetPreviousSessionHigh != _lastSessionHighForCache
+bool _sessionLowChanged = targetPreviousSessionLow != _lastSessionLowForCache
+if _sessionHighChanged
+    _lastSessionHighForCache := targetPreviousSessionHigh
+    targetHigherLiquidity := na
+    targetHigherLiquidityBar := na
+if _sessionLowChanged
+    _lastSessionLowForCache := targetPreviousSessionLow
+    targetLowerLiquidity := na
+    targetLowerLiquidityBar := na
+
+// A newly confirmed pivot can become the nearest level without a full scan.
+if not na(targetPivotHigh) and targetPivotHigh > high
+    if na(targetHigherLiquidity) or targetPivotHigh < targetHigherLiquidity
+        targetHigherLiquidity := targetPivotHigh
+        targetHigherLiquidityBar := bar_index - targetOBSwingLen
+if not na(targetPivotLow) and targetPivotLow < low
+    if na(targetLowerLiquidity) or targetPivotLow > targetLowerLiquidity
+        targetLowerLiquidity := targetPivotLow
+        targetLowerLiquidityBar := bar_index - targetOBSwingLen
+
+// Rescan the retained pivot arrays only when the cached level is no longer
+// valid relative to price. This avoids 2 x N array iterations on every bar.
+bool _rescanHigher = na(targetHigherLiquidity) or targetHigherLiquidity <= high
+if _rescanHigher
+    targetHigherLiquidity := na
+    targetHigherLiquidityBar := na
+    if array.size(targetLiquidityHighs) > 0
+        for i = 0 to array.size(targetLiquidityHighs) - 1
+            float level = array.get(targetLiquidityHighs, i)
+            int levelBar = array.get(targetLiquidityHighBars, i)
+            if levelBar < bar_index and level > high and (na(targetHigherLiquidity) or level < targetHigherLiquidity)
+                targetHigherLiquidity := level
+                targetHigherLiquidityBar := levelBar
+
+bool _rescanLower = na(targetLowerLiquidity) or targetLowerLiquidity >= low
+if _rescanLower
+    targetLowerLiquidity := na
+    targetLowerLiquidityBar := na
+    if array.size(targetLiquidityLows) > 0
+        for i = 0 to array.size(targetLiquidityLows) - 1
+            float level = array.get(targetLiquidityLows, i)
+            int levelBar = array.get(targetLiquidityLowBars, i)
+            if levelBar < bar_index and level < low and (na(targetLowerLiquidity) or level > targetLowerLiquidity)
+                targetLowerLiquidity := level
+                targetLowerLiquidityBar := levelBar
+
+// Completed-session liquidity participates in the same nearest-level choice.
+if not na(targetPreviousSessionHigh) and targetPreviousSessionHigh > high
+    if na(targetHigherLiquidity) or targetPreviousSessionHigh < targetHigherLiquidity
+        targetHigherLiquidity := targetPreviousSessionHigh
+        targetHigherLiquidityBar := na
+if not na(targetPreviousSessionLow) and targetPreviousSessionLow < low
+    if na(targetLowerLiquidity) or targetPreviousSessionLow > targetLowerLiquidity
+        targetLowerLiquidity := targetPreviousSessionLow
+        targetLowerLiquidityBar := na
+
+//----------------------------------------------------
+// Target OB search.
+// Uses the reference indicator's wick boundaries:
+// bearish OB = bullish base candle followed by bearish
+// displacement, with the entire candidate above target.
+// bullish OB = bearish base candle followed by bullish
+// displacement, with the entire candidate below target.
+//----------------------------------------------------
+
+targetOBATR = ta.atr(14)
+
+f_findTargetOB(float target, bool bearishOB, int lookback, float displacementATR) =>
+    float bestTop = na
+    float bestBottom = na
+    int bestBar = na
+    float bestDistance = na
+
+    if not na(target)
+        for i = 2 to lookback
+            bool enoughHistory = bar_index >= i
+
+            if enoughHistory
+                bool baseBullish = close[i] > open[i]
+                bool baseBearish = close[i] < open[i]
+
+                bool nextBearish = close[i - 1] < open[i - 1]
+                bool nextBullish = close[i - 1] > open[i - 1]
+
+                float nextBody = math.abs(close[i - 1] - open[i - 1])
+                float nextATR = targetOBATR[i - 1]
+
+                bool bearishDisplacement =
+                     nextBearish and
+                     not na(nextATR) and
+                     nextBody >= nextATR * displacementATR and
+                     close[i - 1] < low[i]
+
+                bool bullishDisplacement =
+                     nextBullish and
+                     not na(nextATR) and
+                     nextBody >= nextATR * displacementATR and
+                     close[i - 1] > high[i]
+
+                float candidateTop = high[i]
+                float candidateBottom = low[i]
+
+                if bearishOB and
+                   baseBullish and
+                   bearishDisplacement and
+                   candidateBottom > target
+
+                    float distance = candidateBottom - target
+
+                    if na(bestDistance) or distance < bestDistance
+                        bestDistance := distance
+                        bestTop := candidateTop
+                        bestBottom := candidateBottom
+                        bestBar := bar_index - i
+
+                if not bearishOB and
+                   baseBearish and
+                   bullishDisplacement and
+                   candidateTop < target
+
+                    float distance = target - candidateTop
+
+                    if na(bestDistance) or distance < bestDistance
+                        bestDistance := distance
+                        bestTop := candidateTop
+                        bestBottom := candidateBottom
+                        bestBar := bar_index - i
+
+    [bestTop, bestBottom, bestBar]
+
+//----------------------------------------------------
+// Persistent target OB state.
+//----------------------------------------------------
+
+var float targetBearOBTop = na
+var float targetBearOBBottom = na
+var int targetBearOBBar = na
+var float targetBearLiquidityTarget = na
+
+var float targetBullOBTop = na
+var float targetBullOBBottom = na
+var int targetBullOBBar = na
+var float targetBullLiquidityTarget = na
+
+var box targetBearOBBox = na
+var box targetBullOBBox = na
+
+//----------------------------------------------------
+// HIGH SWEEP -> next higher liquidity -> bearish OB above target.
+// The sweep event is the existing strategy's bearish liquidity
+// attack; the target/OB logic does not alter that event.
+//----------------------------------------------------
+
+if bearLiquiditySweepBar == bar_index
+    targetBearLiquidityTarget := targetHigherLiquidity
+
+    [foundBearOBTop, foundBearOBBottom, foundBearOBBar] =
+         f_findTargetOB(
+             targetBearLiquidityTarget,
+             true,
+             targetOBLookback,
+             targetOBDisplacementATR)
+
+    targetBearOBTop := foundBearOBTop
+    targetBearOBBottom := foundBearOBBottom
+    targetBearOBBar := foundBearOBBar
+
+    if not na(targetBearOBBox)
+        box.delete(targetBearOBBox)
+        targetBearOBBox := na
+
+    if showTargetOBReference and not na(targetBearOBBar)
+        targetBearOBBox :=
+             box.new(
+                 left=targetBearOBBar,
+                 top=targetBearOBTop,
+                 right=bar_index + 1,
+                 bottom=targetBearOBBottom,
+                 extend=extend.right,
+                 bgcolor=color.new(color.red, 86),
+                 border_color=color.new(color.red, 10))
+
+//----------------------------------------------------
+// LOW SWEEP -> next lower liquidity -> bullish OB below target.
+//----------------------------------------------------
+
+if bullLiquiditySweepBar == bar_index
+    targetBullLiquidityTarget := targetLowerLiquidity
+
+    [foundBullOBTop, foundBullOBBottom, foundBullOBBar] =
+         f_findTargetOB(
+             targetBullLiquidityTarget,
+             false,
+             targetOBLookback,
+             targetOBDisplacementATR)
+
+    targetBullOBTop := foundBullOBTop
+    targetBullOBBottom := foundBullOBBottom
+    targetBullOBBar := foundBullOBBar
+
+    if not na(targetBullOBBox)
+        box.delete(targetBullOBBox)
+        targetBullOBBox := na
+
+    if showTargetOBReference and not na(targetBullOBBar)
+        targetBullOBBox :=
+             box.new(
+                 left=targetBullOBBar,
+                 top=targetBullOBTop,
+                 right=bar_index + 1,
+                 bottom=targetBullOBBottom,
+                 extend=extend.right,
+                 bgcolor=color.new(color.lime, 86),
+                 border_color=color.new(color.lime, 10))
+
+//----------------------------------------------------
+// Keep the target OB until invalidated, matching the
+// supplied reference indicator.
+//----------------------------------------------------
+
+if targetOBKeepUntilInvalid
+    if not na(targetBearOBTop) and close > targetBearOBTop
+        targetBearOBTop := na
+        targetBearOBBottom := na
+        targetBearOBBar := na
+        targetBearLiquidityTarget := na
+
+        if not na(targetBearOBBox)
+            box.delete(targetBearOBBox)
+            targetBearOBBox := na
+
+    if not na(targetBullOBBottom) and close < targetBullOBBottom
+        targetBullOBTop := na
+        targetBullOBBottom := na
+        targetBullOBBar := na
+        targetBullLiquidityTarget := na
+
+        if not na(targetBullOBBox)
+            box.delete(targetBullOBBox)
+            targetBullOBBox := na
+
+//====================================================
+// Institutional Order Detection
+//====================================================
+
+bullInstitutionalOrder =
+     silverBulletActive and
+     (not bullStructureActive or bullStructureFibLocked) and
+     (bullStructureActive or buyReady) and
+     buyFlipActive and
+     close[1] < open[1] and
+     close > high[1] and
+     (close - open) >= ta.atr(entryAtrLength) * 0.50
+
+bearInstitutionalOrder =
+     silverBulletActive and
+     (not bearStructureActive or bearStructureFibLocked) and
+     (bearStructureActive or sellReady) and
+     sellFlipActive and
+     close[1] > open[1] and
+     close < low[1] and
+     (open - close) >= ta.atr(entryAtrLength) * 0.50
+
+var int bullEntryState = 0
+var int bearEntryState = 0
+
+var int bullOrderBar = na
+var int bearOrderBar = na
+
+var int bullPullbackBar = na
+var int bearPullbackBar = na
+
+var float bullSelectedFib = na
+var float bearSelectedFib = na
+
+var string bullEntryQuality = ""
+var string bearEntryQuality = ""
+
+//====================================================
+// Start Institutional Sequence
+// A setup must originate and complete inside one active window.
+// Incomplete sequences are cleared when the window closes.
+//====================================================
+
+silverBulletWindowJustClosed = not silverBulletActive and silverBulletActive[1]
+if silverBulletWindowJustClosed
+    if not bullTradeCycleActive and bullEntryState != 4
+        bullStructureFibLocked := false
+        bullLockedFibStartPrice := na
+        bullLockedFibEndPrice := na
+        bullLockedFibStartBar := na
+        bullLockedFibEndBar := na
+        bullStructureActive := false
+        bullEntryState := 0
+        bullSelectedFib := na
+        bullEntryQuality := ""
+        bullPullbackBar := na
+    if not bearTradeCycleActive and bearEntryState != 4
+        bearStructureFibLocked := false
+        bearLockedFibStartPrice := na
+        bearLockedFibEndPrice := na
+        bearLockedFibStartBar := na
+        bearLockedFibEndBar := na
+        bearStructureActive := false
+        bearEntryState := 0
+        bearSelectedFib := na
+        bearEntryQuality := ""
+        bearPullbackBar := na
+
+if bullInstitutionalOrder
+    bullEntryState := 1
+    bullOrderBar := bar_index
+    bullPullbackBar := na
+    bullSelectedFib := na
+    bullEntryQuality := ""
+
+    bearEntryState := 0
+    bearSelectedFib := na
+    bearEntryQuality := ""
+
+if bearInstitutionalOrder
+    bearEntryState := 1
+    bearOrderBar := bar_index
+    bearPullbackBar := na
+    bearSelectedFib := na
+    bearEntryQuality := ""
+
+    bullEntryState := 0
+    bullSelectedFib := na
+    bullEntryQuality := ""
+
+//====================================================
+// Pullback Selection
+// 68.1% preferred
+// 78.6% second
+// 88% least preferred
+//====================================================
+
+bullPullback68 =
+     bullEntryState == 1 and
+     not na(buyFib68) and
+     low <= buyFib68
+
+bullPullback78 =
+     bullEntryState == 1 and
+     not na(buyFib78) and
+     low <= buyFib78
+
+bullPullback88 =
+     bullEntryState == 1 and
+     not na(buyFib88) and
+     low <= buyFib88
+
+bearPullback68 =
+     bearEntryState == 1 and
+     not na(sellFib68) and
+     high >= sellFib68
+
+bearPullback78 =
+     bearEntryState == 1 and
+     not na(sellFib78) and
+     high >= sellFib78
+
+bearPullback88 =
+     bearEntryState == 1 and
+     not na(sellFib88) and
+     high >= sellFib88
+
+if bullEntryState == 1
+    if bullPullback68
+        bullEntryState := 2
+        bullPullbackBar := bar_index
+        bullSelectedFib := buyFib68
+        bullEntryQuality := "68.1% PREFERRED"
+    else if bullPullback78
+        bullEntryState := 2
+        bullPullbackBar := bar_index
+        bullSelectedFib := buyFib78
+        bullEntryQuality := "78.6% SECOND"
+    else if bullPullback88
+        bullEntryState := 2
+        bullPullbackBar := bar_index
+        bullSelectedFib := buyFib88
+        bullEntryQuality := "88% LAST RESORT"
+
+if bearEntryState == 1
+    if bearPullback68
+        bearEntryState := 2
+        bearPullbackBar := bar_index
+        bearSelectedFib := sellFib68
+        bearEntryQuality := "68.1% PREFERRED"
+    else if bearPullback78
+        bearEntryState := 2
+        bearPullbackBar := bar_index
+        bearSelectedFib := sellFib78
+        bearEntryQuality := "78.6% SECOND"
+    else if bearPullback88
+        bearEntryState := 2
+        bearPullbackBar := bar_index
+        bearSelectedFib := sellFib88
+        bearEntryQuality := "88% LAST RESORT"
+
+//====================================================
+// Pullback / Retest Expiration
+//====================================================
+
+bullWindowExpired =
+     bullEntryState >= 2 and
+     not na(bullPullbackBar) and
+     bar_index - bullPullbackBar > entryRetestBars
+
+bearWindowExpired =
+     bearEntryState >= 2 and
+     not na(bearPullbackBar) and
+     bar_index - bearPullbackBar > entryRetestBars
+
+if bullWindowExpired
+    bullEntryState := 0
+    if not bullTradeCycleActive
+        bullStructureFibLocked := false
+        bullLockedFibStartPrice := na
+        bullLockedFibEndPrice := na
+        bullLockedFibStartBar := na
+        bullLockedFibEndBar := na
+        bullStructureActive := false
+    bullSelectedFib := na
+    bullEntryQuality := ""
+
+if bearWindowExpired
+    bearEntryState := 0
+    if not bearTradeCycleActive
+        bearStructureFibLocked := false
+        bearLockedFibStartPrice := na
+        bearLockedFibEndPrice := na
+        bearLockedFibStartBar := na
+        bearLockedFibEndBar := na
+        bearStructureActive := false
+    bearSelectedFib := na
+    bearEntryQuality := ""
+
+//====================================================
+// Retest
+//====================================================
+
+bullRetest =
+     bullEntryState == 2 and
+     not na(bullSelectedFib) and
+     low <= bullSelectedFib and
+     close > bullSelectedFib
+
+bearRetest =
+     bearEntryState == 2 and
+     not na(bearSelectedFib) and
+     high >= bearSelectedFib and
+     close < bearSelectedFib
+
+//====================================================
+// Candle Confirmation
+//====================================================
+
+bullCandleConfirmation =
+     bullRetest and
+     close > open and
+     close > high[1]
+
+bearCandleConfirmation =
+     bearRetest and
+     close < open and
+     close < low[1]
+
+if bullCandleConfirmation
+    bullEntryState := 3
+
+if bearCandleConfirmation
+    bearEntryState := 3
+
+//====================================================
+// M5 Final Confirmation
+//====================================================
+
+bullM5Confirmed =
+     bullEntryState == 3 and
+     m5BullEntryDisplacement
+
+bearM5Confirmed =
+     bearEntryState == 3 and
+     m5BearEntryDisplacement
+
+// Prospective lots use the same OB-anchored stop geometry as the confirmed Fib trade.
+float prospectiveBuySL = not na(targetBullOBBottom) ? targetBullOBBottom - syminfo.mintick : na
+float prospectiveSellSL = not na(targetBearOBTop) ? targetBearOBTop + syminfo.mintick : na
+float prospectiveBuyLots = not na(projectedBuyEntry) and not na(prospectiveBuySL) ? f_calculateLots(math.abs(projectedBuyEntry - prospectiveBuySL), riskCashNow, pointValueForSizing, effectiveContractSize) : 0.0
+float prospectiveSellLots = not na(projectedSellEntry) and not na(prospectiveSellSL) ? f_calculateLots(math.abs(prospectiveSellSL - projectedSellEntry), riskCashNow, pointValueForSizing, effectiveContractSize) : 0.0
+float prospectiveBuyQty = prospectiveBuyLots * effectiveContractSize
+float prospectiveSellQty = prospectiveSellLots * effectiveContractSize
+
+// Display the active setup's TP1 reward relative to its OB-anchored stop risk.
+float buyRiskDistance = not na(projectedBuyEntry) and not na(prospectiveBuySL) ? math.abs(projectedBuyEntry - prospectiveBuySL) : na
+float buyRewardDistance = not na(projectedBuyEntry) and not na(buyTp1Fib) ? math.abs(buyTp1Fib - projectedBuyEntry) : na
+float sellRiskDistance = not na(projectedSellEntry) and not na(prospectiveSellSL) ? math.abs(prospectiveSellSL - projectedSellEntry) : na
+float sellRewardDistance = not na(projectedSellEntry) and not na(sellTp1Fib) ? math.abs(projectedSellEntry - sellTp1Fib) : na
+float riskReward = showBuy and not na(buyRiskDistance) and buyRiskDistance > 0 and not na(buyRewardDistance) ? buyRewardDistance / buyRiskDistance : showSell and not na(sellRiskDistance) and sellRiskDistance > 0 and not na(sellRewardDistance) ? sellRewardDistance / sellRiskDistance : na
+
+
+//====================================================
+// PERFORMANCE + ACCOUNT LOT-SIZING TABLE
+// Uses actual TradingView strategy trades on this chart timeframe.
+// Actual Strategy Tester quantities are calculated from account risk,
+// entry-to-OB-stop distance and the configured contract specification.
+// Environment diagnostics flag chart timeframes above scanner timeframes
+// and provide a manual FX fallback when TradingView conversion is unavailable.
+//====================================================
+int perfMonthStart = timestamp(syminfo.timezone, year(timenow), month(timenow), 1, 0, 0)
+int perfQuarterMonth = int(math.floor((month(timenow) - 1) / 3) * 3 + 1)
+int perfQuarterStart = timestamp(syminfo.timezone, year(timenow), perfQuarterMonth, 1, 0, 0)
+int perfSixMonthStart = timenow - 183 * 24 * 60 * 60 * 1000
+int perfYearStart = timestamp(syminfo.timezone, year(timenow), 1, 1, 0, 0)
+int selectedPeriodStart = performancePeriod == "Current Month" ? perfMonthStart : performancePeriod == "Current Quarter" ? perfQuarterStart : performancePeriod == "Last 6 Months" ? perfSixMonthStart : performancePeriod == "Year to Date" ? perfYearStart : 0
+f_perfMoney(float v) => (v >= 0 ? "+$" : "-$") + str.tostring(math.abs(v), "#.##")
+
+var int[] sizingEntryTimes = array.new_int()
+var string[] sizingEntryIds = array.new_string()
+var map<int, int> sizingEntryMap = map.new<int, int>()
+var float[] sizingEntryQtys = array.new_float()
+var float[] sizingEntryRiskCash = array.new_float()
+var float[] sizingClosedQtys = array.new_float()
+var float[] sizingClosedNets = array.new_float()
+var int[] sizingLastExitTimes = array.new_int()
+var int lastProcessedClosedTrades = 0
+varip int lastSizingEntryTime = na
+
+// Aggregate partial TP/SL fills back into one completed position, so
+// the performance statistics count a trade once, like the EMA table.
+if strategy.closedtrades > lastProcessedClosedTrades
+    for i = lastProcessedClosedTrades to strategy.closedtrades - 1
+        int closedEntryTime = strategy.closedtrades.entry_time(i)
+        string closedEntryId = strategy.closedtrades.entry_id(i)
+        int matchedEntry = map.contains(sizingEntryMap, closedEntryTime) ? map.get(sizingEntryMap, closedEntryTime) : -1
+        if matchedEntry >= 0 and array.get(sizingEntryIds, matchedEntry) == closedEntryId
+            float partQty = math.abs(strategy.closedtrades.size(i))
+            float partNet = strategy.closedtrades.profit(i) - strategy.closedtrades.commission(i)
+            array.set(sizingClosedQtys, matchedEntry, array.get(sizingClosedQtys, matchedEntry) + partQty)
+            array.set(sizingClosedNets, matchedEntry, array.get(sizingClosedNets, matchedEntry) + partNet)
+            array.set(sizingLastExitTimes, matchedEntry, strategy.closedtrades.exit_time(i))
+    lastProcessedClosedTrades := strategy.closedtrades
+
+if barstate.islast
+    int perfTrades = 0
+    int perfWins = 0
+    int perfLosses = 0
+    int completedTradeCount = 0
+    float perfGrossProfit = 0.0
+    float perfGrossLoss = 0.0
+    float perfNet = 0.0
+    float perfTotalR = 0.0
+    float perfPriorNet = 0.0
+    if array.size(sizingEntryTimes) > 0
+        for j = 0 to array.size(sizingEntryTimes) - 1
+            float entryQty = array.get(sizingEntryQtys, j)
+            float closedQty = array.get(sizingClosedQtys, j)
+            if entryQty > 0 and closedQty >= entryQty - math.max(1e-8, entryQty * 1e-6)
+                completedTradeCount += 1
+        int lastThirtyStart = math.max(0, completedTradeCount - 30)
+        int completedIndex = 0
+        for j = 0 to array.size(sizingEntryTimes) - 1
+            float entryQty = array.get(sizingEntryQtys, j)
+            float closedQty = array.get(sizingClosedQtys, j)
+            bool fullyClosed = entryQty > 0 and closedQty >= entryQty - math.max(1e-8, entryQty * 1e-6)
+            if fullyClosed
+                float tradeProfit = array.get(sizingClosedNets, j)
+                int tradeExitTime = array.get(sizingLastExitTimes, j)
+                bool includeByPeriod = performancePeriod == "All History" or (performancePeriod == "Last 30 Closed Trades" ? completedIndex >= lastThirtyStart : tradeExitTime >= selectedPeriodStart and tradeExitTime <= timenow)
+                if includeByPeriod
+                    perfTrades += 1
+                    perfNet += tradeProfit
+                    if tradeProfit > 0
+                        perfWins += 1
+                        perfGrossProfit += tradeProfit
+                    else if tradeProfit < 0
+                        perfLosses += 1
+                        perfGrossLoss += math.abs(tradeProfit)
+                    float riskAtEntry = array.get(sizingEntryRiskCash, j)
+                    if riskAtEntry > 0
+                        perfTotalR += tradeProfit / riskAtEntry
+                else if performancePeriod == "Last 30 Closed Trades" or tradeExitTime < selectedPeriodStart
+                    perfPriorNet += tradeProfit
+                completedIndex += 1
+
+    float perfWinRate = perfTrades > 0 ? 100.0 * perfWins / perfTrades : na
+    float perfProfitFactor = perfGrossLoss > 0 ? perfGrossProfit / perfGrossLoss : na
+    float perfAvgTrade = perfTrades > 0 ? perfNet / perfTrades : na
+    float perfReferenceBalance = openingAccountBalance + perfPriorNet
+    float perfEndingBalance = perfReferenceBalance + perfNet
+    if showPerformance
+        table.clear(performanceInfo, 0, 0, 1, 24)
+        f_setCell(performanceInfo, 0, 0, "FIB RETRACE + OB PERFORMANCE", color.new(accentColor, 65), panelTextColor)
+        f_setCell(performanceInfo, 1, 0, performancePeriod, panelBgAlt, panelTextColor)
+        f_setCell(performanceInfo, 0, 1, "Closed Trades", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 1, str.tostring(perfTrades), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 2, "Wins / Losses", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 2, str.tostring(perfWins) + " / " + str.tostring(perfLosses), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 3, "Win Rate", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 3, na(perfWinRate) ? "—" : str.tostring(perfWinRate, "#.0") + "%", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 4, "Profit Factor", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 4, na(perfProfitFactor) ? (perfGrossProfit > 0 and perfGrossLoss == 0 ? "∞" : "—") : str.tostring(perfProfitFactor, "#.###"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 5, "Net P/L", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 5, perfTrades > 0 ? f_perfMoney(perfNet) : "—", panelBgBody, perfNet >= 0 ? color.lime : color.red)
+        f_setCell(performanceInfo, 0, 6, "Total R", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 6, str.tostring(perfTotalR, "#.##") + "R", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 7, "Average / Trade", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 7, na(perfAvgTrade) ? "—" : f_perfMoney(perfAvgTrade), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 8, "Reference Balance", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 8, "$" + str.tostring(perfReferenceBalance, "#.##"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 9, "Ending Balance", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 9, "$" + str.tostring(perfEndingBalance, "#.##"), panelBgBody, perfEndingBalance >= perfReferenceBalance ? color.lime : color.red)
+        f_setCell(performanceInfo, 0, 10, "Open Trades", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 10, str.tostring(strategy.opentrades), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 11, "Target RR", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 11, "1:" + str.tostring(riskReward, "#.##"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 12, "Instrument", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 12, syminfo.ticker, panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 13, "Contract / Lot", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 13, str.tostring(effectiveContractSize, "#.########"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 14, "Account Balance", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 14, "$" + str.tostring(riskBalanceNow, "#.##"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 15, "Risk Calculation", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 15, riskMode, panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 16, "Risk Amount / Trade", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 16, "$" + str.tostring(riskCashNow, "#.##"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 17, "Projected BUY Lots", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 17, str.tostring(prospectiveBuyLots, "#.###"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 18, "Projected SELL Lots", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 18, str.tostring(prospectiveSellLots, "#.###"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 19, "BUY Strategy Quantity", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 19, str.tostring(prospectiveBuyQty, "#.########"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 20, "SELL Strategy Quantity", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 20, str.tostring(prospectiveSellQty, "#.########"), panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 0, 21, "Chart Timeframe", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 21, fibTimeframeText, panelBgBody, panelTextColor)
+        bool chartAboveM5 = timeframe.in_seconds(timeframe.period) > timeframe.in_seconds(mtfTf1)
+        bool chartAboveAnyScannerTf = chartAboveM5 or timeframe.in_seconds(timeframe.period) > timeframe.in_seconds(mtfTf2) or timeframe.in_seconds(timeframe.period) > timeframe.in_seconds(mtfTf3) or timeframe.in_seconds(timeframe.period) > timeframe.in_seconds(mtfTf4) or timeframe.in_seconds(timeframe.period) > timeframe.in_seconds(mtfTf5) or timeframe.in_seconds(timeframe.period) > timeframe.in_seconds(mtfTf6)
+        f_setCell(performanceInfo, 0, 22, "MTF Chart Compatibility", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 22, chartAboveAnyScannerTf ? "WARNING: chart is above one or more scanner TFs" : "OK — chart TF is not above scanner TFs", panelBgBody, chartAboveAnyScannerTf ? color.orange : color.lime)
+        bool tvFxAvailable = not na(strategy.convert_to_account(1.0))
+        f_setCell(performanceInfo, 0, 23, "Symbol / Account FX", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 23, tvFxAvailable ? "TradingView conversion active" : "Fallback rate: " + str.tostring(manualSymbolToAccountFxRate, "#.####"), panelBgBody, tvFxAvailable ? color.lime : color.orange)
+        bool silverFeedAvailable = not na(silverClose) and not na(silverMa)
+        f_setCell(performanceInfo, 0, 24, "SILVER Proxy Feed", panelBgBody, panelTextColor)
+        f_setCell(performanceInfo, 1, 24, silverFeedAvailable ? "Available" : "NO DATA — check symbol/feed access", panelBgBody, silverFeedAvailable ? color.lime : color.orange)
+    else
+        table.clear(performanceInfo, 0, 0, 1, 24)
+
+
+
+
+//====================================================
+// MULTI-TIMEFRAME INSTITUTIONAL OB SCANNER
+// Six independent timeframe engines. The EA source exposes the scanner
+// contract and defaults (swing=3, ATR=14, displacement=0.80, lookback=200,
+// mitigation confirmation=20, sweep validity=30), while its implementation
+// is an external include. This Pine module implements that contract directly.
+// It detects a prior opposite candle before a qualified structure break,
+// maintains the historical zone until invalidation, and tracks first
+// mitigation -> liquidity sweep/reclaim -> closed-bar confirmation.
+//====================================================
+
+f_vtMtfEngine() =>
+    // Each request.security() instance owns its own timeframe-local state.
+    // Detection and mitigation/sweep/reclaim confirmation are processed
+    // together here, rather than running 12 lifecycle engines on chart TF.
+    var float _swingHigh = na
+    var float _swingLow = na
+    var float _bullTop = na
+    var float _bullBot = na
+    var int _bullTime = na
+    var float _bearTop = na
+    var float _bearBot = na
+    var int _bearTime = na
+
+    var int _bullTrackedTime = na
+    var int _bullMitigationBar = na
+    var int _bullSweepBar = na
+    var bool _bullConsumed = false
+    var int _bearTrackedTime = na
+    var int _bearMitigationBar = na
+    var int _bearSweepBar = na
+    var bool _bearConsumed = false
+
+    _ph = ta.pivothigh(high, mtfSwingLen, mtfSwingLen)
+    _pl = ta.pivotlow(low, mtfSwingLen, mtfSwingLen)
+    if not na(_ph)
+        _swingHigh := _ph
+    if not na(_pl)
+        _swingLow := _pl
+
+    _atr = ta.atr(mtfAtrLen)
+    _body = math.abs(close - open)
+    // Evaluate on every bar inside each request.security() context.
+    _crossAboveSwing = ta.crossover(close, _swingHigh)
+    _crossBelowSwing = ta.crossunder(close, _swingLow)
+    _bullBreak = not na(_swingHigh) and _crossAboveSwing and close > open and _body >= _atr * mtfDisplacement
+    _bearBreak = not na(_swingLow) and _crossBelowSwing and close < open and _body >= _atr * mtfDisplacement
+
+    // O(1) lookup of the latest opposing candle; the age check retains
+    // the configured scanner lookback without a per-bar historical loop.
+    _lastBearBar = ta.valuewhen(close < open, bar_index, 0)
+    _lastBearHigh = ta.valuewhen(close < open, high, 0)
+    _lastBearLow = ta.valuewhen(close < open, low, 0)
+    _lastBearTime = ta.valuewhen(close < open, time, 0)
+    _lastBullBar = ta.valuewhen(close > open, bar_index, 0)
+    _lastBullHigh = ta.valuewhen(close > open, high, 0)
+    _lastBullLow = ta.valuewhen(close > open, low, 0)
+    _lastBullTime = ta.valuewhen(close > open, time, 0)
+
+    if _bullBreak and not na(_lastBearBar) and bar_index - _lastBearBar <= mtfLookback
+        _bullTop := _lastBearHigh
+        _bullBot := _lastBearLow
+        _bullTime := _lastBearTime
+    if _bearBreak and not na(_lastBullBar) and bar_index - _lastBullBar <= mtfLookback
+        _bearTop := _lastBullHigh
+        _bearBot := _lastBullLow
+        _bearTime := _lastBullTime
+
+    if not na(_bullBot) and close < _bullBot
+        _bullTop := na
+        _bullBot := na
+        _bullTime := na
+    if not na(_bearTop) and close > _bearTop
+        _bearTop := na
+        _bearBot := na
+        _bearTime := na
+
+    if not na(_bullTime) and _bullTrackedTime != _bullTime
+        _bullTrackedTime := _bullTime
+        _bullMitigationBar := na
+        _bullSweepBar := na
+        _bullConsumed := false
+    if not na(_bearTime) and _bearTrackedTime != _bearTime
+        _bearTrackedTime := _bearTime
+        _bearMitigationBar := na
+        _bearSweepBar := na
+        _bearConsumed := false
+
+    _bullValid = not na(_bullTop) and not na(_bullBot) and not na(_bullTime)
+    _bearValid = not na(_bearTop) and not na(_bearBot) and not na(_bearTime)
+    _bullTouch = _bullValid and high >= _bullBot and low <= _bullTop
+    _bearTouch = _bearValid and high >= _bearBot and low <= _bearTop
+    if _bullValid and not _bullConsumed and na(_bullMitigationBar) and _bullTouch
+        _bullMitigationBar := bar_index
+    if _bearValid and not _bearConsumed and na(_bearMitigationBar) and _bearTouch
+        _bearMitigationBar := bar_index
+
+    _priorLow = ta.lowest(low[1], mtfSwingLen)
+    _priorHigh = ta.highest(high[1], mtfSwingLen)
+    _bullSweepReclaim = not na(_priorLow) and low < _priorLow and close > _priorLow
+    _bearSweepReclaim = not na(_priorHigh) and high > _priorHigh and close < _priorHigh
+    _bullWithinSweep = not na(_bullMitigationBar) and bar_index - _bullMitigationBar <= mtfSweepBars
+    _bearWithinSweep = not na(_bearMitigationBar) and bar_index - _bearMitigationBar <= mtfSweepBars
+
+    if _bullValid and not _bullConsumed and na(_bullSweepBar) and _bullWithinSweep and _bullSweepReclaim
+        _bullSweepBar := bar_index
+    if _bearValid and not _bearConsumed and na(_bearSweepBar) and _bearWithinSweep and _bearSweepReclaim
+        _bearSweepBar := bar_index
+
+    _bullWithinConfirm = not na(_bullMitigationBar) and bar_index - _bullMitigationBar <= mtfConfirmBars
+    _bearWithinConfirm = not na(_bearMitigationBar) and bar_index - _bearMitigationBar <= mtfConfirmBars
+    _bullConfirmed = _bullValid and not _bullConsumed and not na(_bullSweepBar) and _bullWithinConfirm and close > _bullTop and close > open
+    _bearConfirmed = _bearValid and not _bearConsumed and not na(_bearSweepBar) and _bearWithinConfirm and close < _bearBot and close < open
+    if _bullConfirmed
+        _bullConsumed := true
+    if _bearConfirmed
+        _bearConsumed := true
+
+    if not na(_bullMitigationBar) and bar_index - _bullMitigationBar > mtfConfirmBars
+        _bullMitigationBar := na
+        _bullSweepBar := na
+    if not na(_bearMitigationBar) and bar_index - _bearMitigationBar > mtfConfirmBars
+        _bearMitigationBar := na
+        _bearSweepBar := na
+
+    _bullStatus = not _bullValid ? 0 : _bullConsumed ? 4 : na(_bullMitigationBar) ? 1 : na(_bullSweepBar) ? 2 : 3
+    _bearStatus = not _bearValid ? 0 : _bearConsumed ? 4 : na(_bearMitigationBar) ? 1 : na(_bearSweepBar) ? 2 : 3
+    [_bullTop, _bullBot, _bullTime, _bullStatus, _bullConfirmed, _bearTop, _bearBot, _bearTime, _bearStatus, _bearConfirmed]
+
+[mtfBullTop1, mtfBullBot1, mtfBullTime1, mtfBullState1, mtfBullConfirm1, mtfBearTop1, mtfBearBot1, mtfBearTime1, mtfBearState1, mtfBearConfirm1] = request.security(syminfo.tickerid, mtfTf1, f_vtMtfEngine(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, calc_bars_count=1000)
+[mtfBullTop2, mtfBullBot2, mtfBullTime2, mtfBullState2, mtfBullConfirm2, mtfBearTop2, mtfBearBot2, mtfBearTime2, mtfBearState2, mtfBearConfirm2] = request.security(syminfo.tickerid, mtfTf2, f_vtMtfEngine(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, calc_bars_count=1000)
+[mtfBullTop3, mtfBullBot3, mtfBullTime3, mtfBullState3, mtfBullConfirm3, mtfBearTop3, mtfBearBot3, mtfBearTime3, mtfBearState3, mtfBearConfirm3] = request.security(syminfo.tickerid, mtfTf3, f_vtMtfEngine(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, calc_bars_count=1000)
+[mtfBullTop4, mtfBullBot4, mtfBullTime4, mtfBullState4, mtfBullConfirm4, mtfBearTop4, mtfBearBot4, mtfBearTime4, mtfBearState4, mtfBearConfirm4] = request.security(syminfo.tickerid, mtfTf4, f_vtMtfEngine(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, calc_bars_count=1000)
+[mtfBullTop5, mtfBullBot5, mtfBullTime5, mtfBullState5, mtfBullConfirm5, mtfBearTop5, mtfBearBot5, mtfBearTime5, mtfBearState5, mtfBearConfirm5] = request.security(syminfo.tickerid, mtfTf5, f_vtMtfEngine(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, calc_bars_count=1000)
+[mtfBullTop6, mtfBullBot6, mtfBullTime6, mtfBullState6, mtfBullConfirm6, mtfBearTop6, mtfBearBot6, mtfBearTime6, mtfBearState6, mtfBearConfirm6] = request.security(syminfo.tickerid, mtfTf6, f_vtMtfEngine(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, calc_bars_count=1000)
+
+mtfBullAny = showMtfScanner and (mtfBullConfirm1 or mtfBullConfirm2 or mtfBullConfirm3 or mtfBullConfirm4 or mtfBullConfirm5 or mtfBullConfirm6)
+mtfBearAny = showMtfScanner and (mtfBearConfirm1 or mtfBearConfirm2 or mtfBearConfirm3 or mtfBearConfirm4 or mtfBearConfirm5 or mtfBearConfirm6)
+mtfBullHigher = (timeframe.in_seconds(mtfTf2) > timeframe.in_seconds() and mtfBullConfirm2) or (timeframe.in_seconds(mtfTf3) > timeframe.in_seconds() and mtfBullConfirm3) or (timeframe.in_seconds(mtfTf4) > timeframe.in_seconds() and mtfBullConfirm4) or (timeframe.in_seconds(mtfTf5) > timeframe.in_seconds() and mtfBullConfirm5) or (timeframe.in_seconds(mtfTf6) > timeframe.in_seconds() and mtfBullConfirm6)
+mtfBearHigher = (timeframe.in_seconds(mtfTf2) > timeframe.in_seconds() and mtfBearConfirm2) or (timeframe.in_seconds(mtfTf3) > timeframe.in_seconds() and mtfBearConfirm3) or (timeframe.in_seconds(mtfTf4) > timeframe.in_seconds() and mtfBearConfirm4) or (timeframe.in_seconds(mtfTf5) > timeframe.in_seconds() and mtfBearConfirm5) or (timeframe.in_seconds(mtfTf6) > timeframe.in_seconds() and mtfBearConfirm6)
+mtfBuyGate = mtfGateMode == "OFF" or (mtfGateMode == "OB_REQUIRED" and mtfBullAny) or (mtfGateMode == "OB_AND_HTF" and mtfBullAny and mtfBullHigher)
+mtfSellGate = mtfGateMode == "OFF" or (mtfGateMode == "OB_REQUIRED" and mtfBearAny) or (mtfGateMode == "OB_AND_HTF" and mtfBearAny and mtfBearHigher)
+
+
+//====================================================
+// ACTIVE MTF ORDER BLOCK — SINGLE RECTANGLE
+// Selects the most recently formed still-valid OB across all six engines.
+// A confirmed entry receives the exact requested label; earlier lifecycle
+// stages remain visible with truthful Active/Mitigated/Sweep status text.
+//====================================================
+f_vtTfLabel(string _tf) =>
+    _tf == "1" ? "M1" : _tf == "5" ? "M5" : _tf == "10" ? "M10" : _tf == "15" ? "M15" : _tf == "30" ? "M30" : _tf == "60" ? "H1" : _tf == "120" ? "H2" : _tf == "240" ? "H4" : _tf == "D" ? "D1" : _tf == "W" ? "W1" : _tf == "M" ? "MN" : _tf
+
+f_vtObCenterText(string _tf, int _direction, int _state) =>
+    string _side = _direction == 1 ? "Bull" : "Bear"
+    string _stage = _state == 4 ? "Entry Confirmed" : _state == 3 ? "Sweep/Reclaim" : _state == 2 ? "Mitigated" : "Active"
+    _tf + " OB " + _side + (_state == 4 ? " Entry Confirmed" : " " + _stage)
+
+var box activeMtfObBox = na
+var int activeMtfObBornTime = na
+var float activeMtfObTop = na
+var float activeMtfObBottom = na
+var int activeMtfObDirection = 0
+var int activeMtfObState = 0
+var string activeMtfObTf = ""
+
+int candidateObDirection = 0
+int candidateObState = 0
+int candidateObBornTime = na
+float candidateObTop = na
+float candidateObBottom = na
+string candidateObTf = ""
+
+// Newest OB candle timestamp wins. On equal timestamps, faster TF has priority.
+if nz(mtfBullState1, 0) > 0 and not na(mtfBullTime1) and (na(candidateObBornTime) or mtfBullTime1 > candidateObBornTime)
+    candidateObDirection := 1
+    candidateObState := mtfBullState1
+    candidateObBornTime := mtfBullTime1
+    candidateObTop := mtfBullTop1
+    candidateObBottom := mtfBullBot1
+    candidateObTf := f_vtTfLabel(mtfTf1)
+if nz(mtfBearState1, 0) > 0 and not na(mtfBearTime1) and (na(candidateObBornTime) or mtfBearTime1 > candidateObBornTime)
+    candidateObDirection := -1
+    candidateObState := mtfBearState1
+    candidateObBornTime := mtfBearTime1
+    candidateObTop := mtfBearTop1
+    candidateObBottom := mtfBearBot1
+    candidateObTf := f_vtTfLabel(mtfTf1)
+if nz(mtfBullState2, 0) > 0 and not na(mtfBullTime2) and (na(candidateObBornTime) or mtfBullTime2 > candidateObBornTime)
+    candidateObDirection := 1
+    candidateObState := mtfBullState2
+    candidateObBornTime := mtfBullTime2
+    candidateObTop := mtfBullTop2
+    candidateObBottom := mtfBullBot2
+    candidateObTf := f_vtTfLabel(mtfTf2)
+if nz(mtfBearState2, 0) > 0 and not na(mtfBearTime2) and (na(candidateObBornTime) or mtfBearTime2 > candidateObBornTime)
+    candidateObDirection := -1
+    candidateObState := mtfBearState2
+    candidateObBornTime := mtfBearTime2
+    candidateObTop := mtfBearTop2
+    candidateObBottom := mtfBearBot2
+    candidateObTf := f_vtTfLabel(mtfTf2)
+if nz(mtfBullState3, 0) > 0 and not na(mtfBullTime3) and (na(candidateObBornTime) or mtfBullTime3 > candidateObBornTime)
+    candidateObDirection := 1
+    candidateObState := mtfBullState3
+    candidateObBornTime := mtfBullTime3
+    candidateObTop := mtfBullTop3
+    candidateObBottom := mtfBullBot3
+    candidateObTf := f_vtTfLabel(mtfTf3)
+if nz(mtfBearState3, 0) > 0 and not na(mtfBearTime3) and (na(candidateObBornTime) or mtfBearTime3 > candidateObBornTime)
+    candidateObDirection := -1
+    candidateObState := mtfBearState3
+    candidateObBornTime := mtfBearTime3
+    candidateObTop := mtfBearTop3
+    candidateObBottom := mtfBearBot3
+    candidateObTf := f_vtTfLabel(mtfTf3)
+if nz(mtfBullState4, 0) > 0 and not na(mtfBullTime4) and (na(candidateObBornTime) or mtfBullTime4 > candidateObBornTime)
+    candidateObDirection := 1
+    candidateObState := mtfBullState4
+    candidateObBornTime := mtfBullTime4
+    candidateObTop := mtfBullTop4
+    candidateObBottom := mtfBullBot4
+    candidateObTf := f_vtTfLabel(mtfTf4)
+if nz(mtfBearState4, 0) > 0 and not na(mtfBearTime4) and (na(candidateObBornTime) or mtfBearTime4 > candidateObBornTime)
+    candidateObDirection := -1
+    candidateObState := mtfBearState4
+    candidateObBornTime := mtfBearTime4
+    candidateObTop := mtfBearTop4
+    candidateObBottom := mtfBearBot4
+    candidateObTf := f_vtTfLabel(mtfTf4)
+if nz(mtfBullState5, 0) > 0 and not na(mtfBullTime5) and (na(candidateObBornTime) or mtfBullTime5 > candidateObBornTime)
+    candidateObDirection := 1
+    candidateObState := mtfBullState5
+    candidateObBornTime := mtfBullTime5
+    candidateObTop := mtfBullTop5
+    candidateObBottom := mtfBullBot5
+    candidateObTf := f_vtTfLabel(mtfTf5)
+if nz(mtfBearState5, 0) > 0 and not na(mtfBearTime5) and (na(candidateObBornTime) or mtfBearTime5 > candidateObBornTime)
+    candidateObDirection := -1
+    candidateObState := mtfBearState5
+    candidateObBornTime := mtfBearTime5
+    candidateObTop := mtfBearTop5
+    candidateObBottom := mtfBearBot5
+    candidateObTf := f_vtTfLabel(mtfTf5)
+if nz(mtfBullState6, 0) > 0 and not na(mtfBullTime6) and (na(candidateObBornTime) or mtfBullTime6 > candidateObBornTime)
+    candidateObDirection := 1
+    candidateObState := mtfBullState6
+    candidateObBornTime := mtfBullTime6
+    candidateObTop := mtfBullTop6
+    candidateObBottom := mtfBullBot6
+    candidateObTf := f_vtTfLabel(mtfTf6)
+if nz(mtfBearState6, 0) > 0 and not na(mtfBearTime6) and (na(candidateObBornTime) or mtfBearTime6 > candidateObBornTime)
+    candidateObDirection := -1
+    candidateObState := mtfBearState6
+    candidateObBornTime := mtfBearTime6
+    candidateObTop := mtfBearTop6
+    candidateObBottom := mtfBearBot6
+    candidateObTf := f_vtTfLabel(mtfTf6)
+
+if barstate.islast
+    if showMtfScanner and showMtfZones and candidateObDirection != 0 and not na(candidateObTop) and not na(candidateObBottom) and not na(candidateObBornTime)
+        bool obChanged = na(activeMtfObBox) or candidateObBornTime != activeMtfObBornTime or candidateObDirection != activeMtfObDirection or candidateObTf != activeMtfObTf
+        activeMtfObDirection := candidateObDirection
+        activeMtfObState := candidateObState
+        activeMtfObTop := candidateObTop
+        activeMtfObBottom := candidateObBottom
+        activeMtfObBornTime := candidateObBornTime
+        activeMtfObTf := candidateObTf
+        color obFill = activeMtfObDirection == 1 ? color.new(color.blue, 78) : color.new(color.red, 78)
+        color obBorder = activeMtfObDirection == 1 ? color.new(color.blue, 5) : color.new(color.red, 5)
+        string obText = f_vtObCenterText(activeMtfObTf, activeMtfObDirection, activeMtfObState)
+        if obChanged
+            if not na(activeMtfObBox)
+                box.delete(activeMtfObBox)
+            activeMtfObBox := box.new(left=activeMtfObBornTime, top=activeMtfObTop, right=time, bottom=activeMtfObBottom, xloc=xloc.bar_time, extend=extend.right, bgcolor=obFill, border_color=obBorder, border_width=1, text=obText, text_color=color.white, text_size=size.small, text_halign=text.align_center, text_valign=text.align_center)
+        else
+            box.set_top(activeMtfObBox, activeMtfObTop)
+            box.set_bottom(activeMtfObBox, activeMtfObBottom)
+            box.set_bgcolor(activeMtfObBox, obFill)
+            box.set_border_color(activeMtfObBox, obBorder)
+            box.set_text(activeMtfObBox, obText)
+    else
+        if not na(activeMtfObBox)
+            box.delete(activeMtfObBox)
+        activeMtfObBox := na
+        activeMtfObBornTime := na
+        activeMtfObTop := na
+        activeMtfObBottom := na
+        activeMtfObDirection := 0
+        activeMtfObState := 0
+        activeMtfObTf := ""
+
+//====================================================
+// FINAL PERMISSION: EXISTING FIB + LIQUIDITY + OB/MSS
+// These are hard gates; a high score cannot override a failed gate.
+// Signals are emitted only after the chart bar is confirmed, preventing
+// realtime score/alert flicker from creating provisional entries.
+//====================================================
+bullFibValid = not na(bullSelectedFib) and (bullSelectedFib == buyFib68 or bullSelectedFib == buyFib78 or bullSelectedFib == buyFib88) and low <= bullSelectedFib and close >= bullSelectedFib
+bearFibValid = not na(bearSelectedFib) and (bearSelectedFib == sellFib68 or bearSelectedFib == sellFib78 or bearSelectedFib == sellFib88) and high >= bearSelectedFib and close <= bearSelectedFib
+
+// Intended external liquidity must lie in the proposed trade direction.
+bullLiquidityAligned = not na(targetHigherLiquidity) and not na(bullSelectedFib) and targetHigherLiquidity > bullSelectedFib
+bearLiquidityAligned = not na(targetLowerLiquidity) and not na(bearSelectedFib) and targetLowerLiquidity < bearSelectedFib
+
+// Require the direction's structural context and an actual target OB.
+bullStructureAligned = (bullStructureActive or buyReady) and not na(targetBullOBTop) and not na(targetBullOBBottom)
+bearStructureAligned = (bearStructureActive or sellReady) and not na(targetBearOBTop) and not na(targetBearOBBottom)
+bullRiskGeometryValid = not na(targetBullOBBottom) and not na(bullSelectedFib) and targetBullOBBottom < bullSelectedFib
+bearRiskGeometryValid = not na(targetBearOBTop) and not na(bearSelectedFib) and targetBearOBTop > bearSelectedFib
+
+bullEntryTrigger =
+     barstate.isconfirmed and silverBulletActive and showEntryEngine and bullM5Confirmed and
+     bullFibValid and bullLiquidityAligned and bullStructureAligned and
+     bullRiskGeometryValid and buyConfluence >= entryMinConfluence and mtfBuyGate
+
+bearEntryTrigger =
+     barstate.isconfirmed and silverBulletActive and showEntryEngine and bearM5Confirmed and
+     bearFibValid and bearLiquidityAligned and bearStructureAligned and
+     bearRiskGeometryValid and sellConfluence >= entryMinConfluence and mtfSellGate
+
+//====================================================
+// Confirmed Entry / SL / TP Storage
+//====================================================
+
+var float confirmedBuyEntry = na
+var float confirmedSellEntry = na
+
+var float confirmedBuySL = na
+var float confirmedSellSL = na
+
+var float confirmedBuyTP1 = na
+var float confirmedBuyTP2 = na
+var float confirmedBuyTP3 = na
+var float confirmedBuyTP4 = na
+var float confirmedBuyTP5 = na
+
+var float confirmedSellTP1 = na
+var float confirmedSellTP2 = na
+var float confirmedSellTP3 = na
+var float confirmedSellTP4 = na
+var float confirmedSellTP5 = na
+var float confirmedBuyLots = 0.0
+var float confirmedSellLots = 0.0
+var float confirmedBuyQty = 0.0
+var float confirmedSellQty = 0.0
+var float confirmedBuyCashRisk = 0.0
+var float confirmedSellCashRisk = 0.0
+
+if bullEntryTrigger
+
+    confirmedBuyEntry := bullSelectedFib
+
+    // SL is anchored to the bullish target OB wick below the
+    // lower liquidity target identified by the reference liquidity engine. The Fib entry and all trade
+    // confirmation logic remain unchanged.
+    confirmedBuySL := not na(targetBullOBBottom) ? targetBullOBBottom - syminfo.mintick : na
+
+    confirmedBuyTP1 := buyTp1Fib
+    confirmedBuyTP2 := buyTp2Fib
+    confirmedBuyTP3 := buyTp3Fib
+
+    confirmedBuyTP4 := confirmedBuyEntry * (1.0 + tp4EntryPct / 100.0)
+    confirmedBuyTP5 := confirmedBuyEntry * (1.0 + finalTpEntryPct / 100.0)
+    confirmedBuyLots := not na(confirmedBuySL) ? f_calculateLots(math.abs(confirmedBuyEntry - confirmedBuySL), riskCashNow, pointValueForSizing, effectiveContractSize) : 0.0
+    confirmedBuyQty := confirmedBuyLots * effectiveContractSize
+    confirmedBuyCashRisk := not na(confirmedBuySL) ? f_toAccountCurrency(math.abs(confirmedBuyEntry - confirmedBuySL) * confirmedBuyQty * pointValueForSizing) : 0.0
+
+    bullEntryState := 4
+    bullTradeCycleActive := true
+    bullTradeEntryBar := bar_index
+    autoActiveFib := "Buy"
+
+if bearEntryTrigger
+
+    confirmedSellEntry := bearSelectedFib
+
+    // SL is anchored to the bearish target OB wick above the
+    // higher liquidity target identified by the reference liquidity engine. The Fib entry and all trade
+    // confirmation logic remain unchanged.
+    confirmedSellSL := not na(targetBearOBTop) ? targetBearOBTop + syminfo.mintick : na
+
+    confirmedSellTP1 := sellTp1Fib
+    confirmedSellTP2 := sellTp2Fib
+    confirmedSellTP3 := sellTp3Fib
+
+    confirmedSellTP4 := confirmedSellEntry * (1.0 - tp4EntryPct / 100.0)
+    confirmedSellTP5 := confirmedSellEntry * (1.0 - finalTpEntryPct / 100.0)
+    confirmedSellLots := not na(confirmedSellSL) ? f_calculateLots(math.abs(confirmedSellSL - confirmedSellEntry), riskCashNow, pointValueForSizing, effectiveContractSize) : 0.0
+    confirmedSellQty := confirmedSellLots * effectiveContractSize
+    confirmedSellCashRisk := not na(confirmedSellSL) ? f_toAccountCurrency(math.abs(confirmedSellSL - confirmedSellEntry) * confirmedSellQty * pointValueForSizing) : 0.0
+
+    bearEntryState := 4
+    bearTradeCycleActive := true
+    bearTradeEntryBar := bar_index
+    autoActiveFib := "Sell"
+
+if not bullTradeCycleActive and not bearTradeCycleActive
+    lifecycleClosedTrades := strategy.closedtrades
+
+bool bullCycleComplete = bullTradeCycleActive and (
+     (enableBacktest and strategy.closedtrades > lifecycleClosedTrades and strategy.position_size == 0) or
+     (not enableBacktest and bar_index > bullTradeEntryBar and (high >= confirmedBuyTP5 or low <= confirmedBuySL)))
+bool bearCycleComplete = bearTradeCycleActive and (
+     (enableBacktest and strategy.closedtrades > lifecycleClosedTrades and strategy.position_size == 0) or
+     (not enableBacktest and bar_index > bearTradeEntryBar and (low <= confirmedSellTP5 or high >= confirmedSellSL)))
+
+if bullCycleComplete
+    bullTradeCycleActive := false
+    bullStructureActive := false
+    bullStructureFibLocked := false
+    bullLockedFibStartPrice := na
+    bullLockedFibEndPrice := na
+    bullLockedFibStartBar := na
+    bullLockedFibEndBar := na
+    bullEntryState := 0
+    bullSelectedFib := na
+    lifecycleClosedTrades := strategy.closedtrades
+
+if bearCycleComplete
+    bearTradeCycleActive := false
+    bearStructureActive := false
+    bearStructureFibLocked := false
+    bearLockedFibStartPrice := na
+    bearLockedFibEndPrice := na
+    bearLockedFibStartBar := na
+    bearLockedFibEndBar := na
+    bearEntryState := 0
+    bearSelectedFib := na
+    lifecycleClosedTrades := strategy.closedtrades
+
+//====================================================
+// 61.8% Confirmation Reference
+// This is NOT an entry.
+//====================================================
+
+bull61Confirmation =
+     buyReady and
+     low <= buyFib61 and
+     close > buyFib61 and
+     close > open
+
+bear61Confirmation =
+     sellReady and
+     high >= sellFib61 and
+     close < sellFib61 and
+     close < open
+
+//====================================================
+// Entry Candle Colours
+//====================================================
+
+bullEntryCandleColor =
+     bullEntryTrigger
+     ? (bullSelectedFib == buyFib68
+         ? bullCandle68Color
+         : bullSelectedFib == buyFib78
+             ? bullCandle78Color
+             : bullCandle88Color)
+     : na
+
+bearEntryCandleColor =
+     bearEntryTrigger
+     ? (bearSelectedFib == sellFib68
+         ? bearCandle68Color
+         : bearSelectedFib == sellFib78
+             ? bearCandle78Color
+             : bearCandle88Color)
+     : na
+
+barcolor(
+     colorEntryCandles
+     ? (bullEntryTrigger
+         ? bullEntryCandleColor
+         : bearEntryTrigger
+             ? bearEntryCandleColor
+             : bull61Confirmation
+                 ? bullCandle61Color
+                 : bear61Confirmation
+                     ? bearCandle61Color
+                     : na)
+     : na)
+
+//====================================================
+// Early Structure Visuals
+// Only one CHOCH marker is printed for each liquidity event.
+// HH/HL and LH/LL information is kept internally so the chart
+// is not flooded with every minor swing.
+//====================================================
+
+plotshape(
+     showStructureEngine and showStructureLabels and bullCHOCH,
+     title="Bullish Structural CHOCH",
+     style=shape.labelup,
+     location=location.belowbar,
+     color=buyColor,
+     text="CHOCH ↑",
+     textcolor=color.white,
+     size=size.small)
+
+plotshape(
+     showStructureEngine and showStructureLabels and bearCHOCH,
+     title="Bearish Structural CHOCH",
+     style=shape.labeldown,
+     location=location.abovebar,
+     color=sellColor,
+     text="CHOCH ↓",
+     textcolor=color.white,
+     size=size.small)
+
+plotshape(
+     showStructureEngine and showStructureLabels and bullLiquidityAttack,
+     title="Sell Side Liquidity Attacked",
+     style=shape.circle,
+     location=location.belowbar,
+     color=sellColor,
+     size=size.tiny,
+     text="SSL")
+
+plotshape(
+     showStructureEngine and showStructureLabels and bearLiquidityAttack,
+     title="Buy Side Liquidity Attacked",
+     style=shape.circle,
+     location=location.abovebar,
+     color=buyColor,
+     size=size.tiny,
+     text="BSL")
+
+if showStructureEngine and showStructureLabels and bullCHOCH
+    label.new(
+         bar_index,
+         low,
+         "CHOCH\nSSL\nHL → HH\nFib Armed",
+         style=label.style_label_up,
+         color=buyColor,
+         textcolor=color.white,
+         size=size.small)
+
+if showStructureEngine and showStructureLabels and bearCHOCH
+    label.new(
+         bar_index,
+         high,
+         "CHOCH\nBSL\nLH → LL\nFib Armed",
+         style=label.style_label_down,
+         color=sellColor,
+         textcolor=color.white,
+         size=size.small)
+
+//====================================================
+// Visual Confirmation Markers
+//====================================================
+
+plotshape(
+     showEntryEngine and bull61Confirmation,
+     title="Bullish 61.8 Confirmation",
+     style=shape.circle,
+     location=location.belowbar,
+     color=bullCandle61Color,
+     size=size.tiny,
+     text="61.8")
+
+plotshape(
+     showEntryEngine and bear61Confirmation,
+     title="Bearish 61.8 Confirmation",
+     style=shape.circle,
+     location=location.abovebar,
+     color=bearCandle61Color,
+     size=size.tiny,
+     text="61.8")
+
+plotshape(
+     showEntryEngine and bullEntryTrigger,
+     title="Bullish Fib Entry",
+     style=shape.labelup,
+     location=location.belowbar,
+     color=bullEntryCandleColor,
+     text="BUY ENTRY",
+     textcolor=color.white,
+     size=size.small)
+
+plotshape(
+     showEntryEngine and bearEntryTrigger,
+     title="Bearish Fib Entry",
+     style=shape.labeldown,
+     location=location.abovebar,
+     color=bearEntryCandleColor,
+     text="SELL ENTRY",
+     textcolor=color.white,
+     size=size.small)
+
+//====================================================
+// Dynamic Entry Information
+//====================================================
+
+if showEntryEngine and showTradeTags and bullEntryTrigger
+
+    label.new(
+         bar_index,
+         low,
+         "BUY ENTRY\n" +
+         (bullStructureActive ? "STRUCTURAL CHOCH CONFIRMED\n" : "") +
+         bullEntryQuality +
+         "\nSL 2 ATR (max 2%): " +
+         str.tostring(confirmedBuySL, format.mintick) +
+         "\nTP1 38.2%: " +
+         str.tostring(confirmedBuyTP1, format.mintick) +
+         "\nTP2 0%: " +
+         str.tostring(confirmedBuyTP2, format.mintick) +
+         "\nTP3 -23.6%: " +
+         str.tostring(confirmedBuyTP3, format.mintick) +
+         "\nTP4 1.50%: " +
+         str.tostring(confirmedBuyTP4, format.mintick) +
+         "\nTP5 1.81% FINAL: " +
+         str.tostring(confirmedBuyTP5, format.mintick),
+         style=label.style_label_up,
+         color=bullEntryCandleColor,
+         textcolor=color.white,
+         size=size.small)
+
+if showEntryEngine and showTradeTags and bearEntryTrigger
+
+    label.new(
+         bar_index,
+         high,
+         "SELL ENTRY\n" +
+         (bearStructureActive ? "STRUCTURAL CHOCH CONFIRMED\n" : "") +
+         bearEntryQuality +
+         "\nSL 2 ATR (max 2%): " +
+         str.tostring(confirmedSellSL, format.mintick) +
+         "\nTP1 38.2%: " +
+         str.tostring(confirmedSellTP1, format.mintick) +
+         "\nTP2 0%: " +
+         str.tostring(confirmedSellTP2, format.mintick) +
+         "\nTP3 -23.6%: " +
+         str.tostring(confirmedSellTP3, format.mintick) +
+         "\nTP4 1.50%: " +
+         str.tostring(confirmedSellTP4, format.mintick) +
+         "\nTP5 1.81% FINAL: " +
+         str.tostring(confirmedSellTP5, format.mintick),
+         style=label.style_label_down,
+         color=bearEntryCandleColor,
+         textcolor=color.white,
+         size=size.small)
+
+//====================================================
+// Alerts
+//====================================================
+
+alertcondition(
+     bullEntryTrigger,
+     title="Vault Bullish Fib Entry Confirmed",
+     message="Bullish institutional order + pullback + retest + candle confirmation + M5 BULL confirmed at preferred Fib entry.")
+
+alertcondition(
+     bearEntryTrigger,
+     title="Vault Bearish Fib Entry Confirmed",
+     message="Bearish institutional order + pullback + retest + candle confirmation + M5 BEAR confirmed at preferred Fib entry.")
+
+//====================================================
+// ACTIVE FIB = BUY/SELL selector controls which ladder is visible.
+//====================================================
+//====================================================
+// SL DISPLAY SYNCHRONIZATION
+// Confirmed SL values are frozen at entry confirmation.
+// The ladder uses confirmedBuySL / confirmedSellSL.
+// ATR is used only for the provisional pre-confirmation SL.
+//====================================================
+
+//====================================================
+// CURRENT-SETUP SL GATE
+// Confirmed SL is displayed only when it belongs to the active setup.
+// Otherwise the ladder uses a provisional SL for the projected entry.
+//====================================================
+// CLEAN RIGHT-SIDE LEVEL LADDER
+//====================================================
+// The strategy calculations are unchanged. Only the chart renderer
+// is replaced: short dotted horizontal lines + compact right-side
+// price tags, matching the requested reference appearance.
+// The existing Zone Box, Flip Marker, Labels, Side Panels, Crucial
+// Break Levels and Reversal Area Tags remain controlled by their
+// existing settings.
+//====================================================
+
+if barstate.islast and showBuy and buyReady
+
+    leftBar = math.min(bullStructureActive ? bullStructureStartBar : buyStartBar, bullStructureActive ? bullStructureEndBar : buyEndBar)
+    rightBar = extendToCurrent ? bar_index : math.max(bullStructureActive ? bullStructureStartBar : buyStartBar, bullStructureActive ? bullStructureEndBar : buyEndBar)
+    rightBar := math.max(rightBar, leftBar + 1)
+
+    topPrice = math.max(activeBuyFibStartPrice, activeBuyFibEndPrice)
+    botPrice = math.min(activeBuyFibStartPrice, activeBuyFibEndPrice)
+
+    // Keep the existing zone / flip / structural visuals unchanged.
+    if showZone and buyFlipActive
+        if not na(buyMainBox)
+            box.delete(buyMainBox)
+        buyMainBox := box.new(left=leftBar, top=topPrice, right=rightBar, bottom=botPrice, xloc=xloc.bar_index, bgcolor=color.new(buyColor, zoneTransp), border_color=color.new(buyColor, 40), border_width=1)
+
+        entryTop = f_buyLevel(topPrice, botPrice, 68.1)
+        entryBot = f_buyLevel(topPrice, botPrice, 88.0)
+        entryHi = math.max(entryTop, entryBot)
+        entryLo = math.min(entryTop, entryBot)
+
+        if not na(buyEntryBox)
+            box.delete(buyEntryBox)
+        buyEntryBox := box.new(left=leftBar, top=entryHi, right=rightBar, bottom=entryLo, xloc=xloc.bar_index, bgcolor=color.new(buyColor, entryTransp), border_color=color.new(buyColor, 70), border_width=1)
+
+        if showBreakLevels
+            if not na(buyBreakLine)
+                line.delete(buyBreakLine)
+            buyBreakLine := line.new(leftBar, botPrice, rightBar, botPrice, xloc=xloc.bar_index, extend=extend.right, color=sellColor, width=2, style=line.style_dashed)
+            if not na(buyBreakLab)
+                label.delete(buyBreakLab)
+            buyBreakLab := label.new(rightBar + 6, botPrice, "CRUCIAL BREAK  " + str.tostring(botPrice, format.mintick), xloc=xloc.bar_index, style=label.style_label_left, color=color.new(color.black, 100), textcolor=sellColor, size=lblSize)
+        else
+            if not na(buyBreakLine)
+                line.delete(buyBreakLine)
+            buyBreakLine := na
+            if not na(buyBreakLab)
+                label.delete(buyBreakLab)
+            buyBreakLab := na
+
+        if showReversalTags
+            revY = f_midLevel(entryHi, entryLo)
+            if not na(buyReversalLab)
+                label.delete(buyReversalLab)
+            buyReversalLab := label.new(rightBar + 6, revY, "PROBABLE REVERSAL AREA", xloc=xloc.bar_index, style=label.style_label_left, color=color.new(color.black, 100), textcolor=buyColor, size=lblSize)
+        else
+            if not na(buyReversalLab)
+                label.delete(buyReversalLab)
+            buyReversalLab := na
+    else
+        if not na(buyMainBox)
+            box.delete(buyMainBox)
+        buyMainBox := na
+        if not na(buyEntryBox)
+            box.delete(buyEntryBox)
+        buyEntryBox := na
+        if not na(buyBreakLine)
+            line.delete(buyBreakLine)
+        buyBreakLine := na
+        if not na(buyBreakLab)
+            label.delete(buyBreakLab)
+        buyBreakLab := na
+        if not na(buyReversalLab)
+            label.delete(buyReversalLab)
+        buyReversalLab := na
+
+    if showFlipMarker
+        if not na(buyFlipMark)
+            label.delete(buyFlipMark)
+        flipX = int(math.floor((leftBar + rightBar) / 2.0))
+        flipY = botPrice - ((topPrice - botPrice) * 0.10)
+        buyFlipMark := label.new(flipX, flipY, "SELL → BUY FLIP @ " + str.tostring(f_midLevel(topPrice, botPrice), format.mintick), xloc=xloc.bar_index, style=label.style_label_up, color=color.new(color.black, 100), textcolor=color.red, size=lblSize)
+
+    // Remove the old full Fib ladder. The reference visual uses only
+    // the two actionable entry/retrace levels.
+    for i = 0 to array.size(buyFibLines) - 1
+        oldLn = array.get(buyFibLines, i)
+        oldLb = array.get(buyFibLabs, i)
+        if not na(oldLn)
+            line.delete(oldLn)
+        if not na(oldLb)
+            label.delete(oldLb)
+        array.set(buyFibLines, i, na)
+        array.set(buyFibLabs, i, na)
+
+    //================================================
+    // ACTIVE BUY TRADE LADDER
+    // The ladder is tied to the same Entry / SL / TP
+    // values used by the BUY trade tag.
+    // Confirmed values always take priority.
+    //================================================
+
+    // IMPORTANT: never borrow an old confirmed trade's values.
+    // The ladder belongs to the CURRENT active BUY setup only.
+    buyConfirmedForCurrentSetup =
+         bullEntryState == 4 and
+         not na(confirmedBuyEntry) and
+         not na(confirmedBuySL) and
+         not na(bullSelectedFib) and
+         math.abs(confirmedBuyEntry - bullSelectedFib) <= syminfo.mintick
+
+    buyLadderEntry = buyConfirmedForCurrentSetup ? confirmedBuyEntry : projectedBuyEntry
+
+    buyLadderTP1 = buyConfirmedForCurrentSetup ? confirmedBuyTP1 : buyTp1Fib
+    buyLadderTP2 = buyConfirmedForCurrentSetup ? confirmedBuyTP2 : buyTp2Fib
+    buyLadderTP3 = buyConfirmedForCurrentSetup ? confirmedBuyTP3 : buyTp3Fib
+    buyLadderTP4 = buyConfirmedForCurrentSetup ? confirmedBuyTP4 : projectedBuyTP4
+    buyLadderTP5 = buyConfirmedForCurrentSetup ? confirmedBuyTP5 : projectedBuyTP5
+
+    buyLadderSL = buyConfirmedForCurrentSetup ? confirmedBuySL :
+         not na(buyLadderEntry) and not na(m5EntryATR) ?
+             buyLadderEntry - math.min(
+                 m5EntryATR * stopLossAtrMultiplier,
+                 buyLadderEntry * (maxStopRiskPct / 100.0)) : na
+
+    // Remove every old Fib/TP ladder object before drawing
+    // the single active BUY trade ladder.
+    for i = 0 to array.size(buyFibLines) - 1
+        oldLn = array.get(buyFibLines, i)
+        oldLb = array.get(buyFibLabs, i)
+        if not na(oldLn)
+            line.delete(oldLn)
+        if not na(oldLb)
+            label.delete(oldLb)
+        array.set(buyFibLines, i, na)
+        array.set(buyFibLabs, i, na)
+
+    ladderLeft = rightBar + buyTpColumnGap
+    ladderRight = ladderLeft + tpLineLength
+    ladderLabelX = ladderRight + ladderTagGap
+
+    // ENTRY — exactly the confirmed BUY entry when confirmed.
+    if showFibLevels and not na(buyLadderEntry)
+        [tmpEntryLine, tmpEntryLab] = f_drawLadderLevel(
+             array.get(buyFibLines, 4),
+             array.get(buyFibLabs, 4),
+             ladderLeft,
+             buyLadderEntry,
+             ladderRight,
+             ladderLabelX,
+             "BUY ENTRY  " + str.tostring(buyLadderEntry, format.mintick),
+             buyColor,
+             buyColor,
+             showLabels)
+        array.set(buyFibLines, 4, tmpEntryLine)
+        array.set(buyFibLabs, 4, tmpEntryLab)
+
+    // TP1 — same value printed in the BUY trade tag.
+    if showTPLevels and not na(buyLadderTP1)
+        [tmpTp1, tmpTp1Lab] = f_drawLadderLevel(
+             array.get(buyTpLines, 0),
+             array.get(buyTpLabs, 0),
+             ladderLeft,
+             buyLadderTP1,
+             ladderRight,
+             ladderLabelX,
+             "BUY TP1  38.2%  " + str.tostring(buyLadderTP1, format.mintick),
+             tpColor,
+             tpColor,
+             showLabels)
+        array.set(buyTpLines, 0, tmpTp1)
+        array.set(buyTpLabs, 0, tmpTp1Lab)
+
+    // TP2 — same value printed in the BUY trade tag.
+    if showTPLevels and not na(buyLadderTP2)
+        [tmpTp2, tmpTp2Lab] = f_drawLadderLevel(
+             array.get(buyTpLines, 1),
+             array.get(buyTpLabs, 1),
+             ladderLeft,
+             buyLadderTP2,
+             ladderRight,
+             ladderLabelX,
+             "BUY TP2  0%  " + str.tostring(buyLadderTP2, format.mintick),
+             tpColor,
+             tpColor,
+             showLabels)
+        array.set(buyTpLines, 1, tmpTp2)
+        array.set(buyTpLabs, 1, tmpTp2Lab)
+
+    // TP3 — same value printed in the BUY trade tag.
+    if showTPLevels and not na(buyLadderTP3)
+        [tmpTp3, tmpTp3Lab] = f_drawLadderLevel(
+             array.get(buyTpLines, 2),
+             array.get(buyTpLabs, 2),
+             ladderLeft,
+             buyLadderTP3,
+             ladderRight,
+             ladderLabelX,
+             "BUY TP3  -23.6%  " + str.tostring(buyLadderTP3, format.mintick),
+             tpColor,
+             tpColor,
+             showLabels)
+        array.set(buyTpLines, 2, tmpTp3)
+        array.set(buyTpLabs, 2, tmpTp3Lab)
+
+    // TP4 — same 1.50% target printed in the BUY trade tag.
+    if showTPLevels and not na(buyLadderTP4)
+        [tmpTp4, tmpTp4Lab] = f_drawLadderLevel(
+             array.get(buyTpLines, 3),
+             array.get(buyTpLabs, 3),
+             ladderLeft,
+             buyLadderTP4,
+             ladderRight,
+             ladderLabelX,
+             "BUY TP4  1.50%  " + str.tostring(buyLadderTP4, format.mintick),
+             tpColor,
+             tpColor,
+             showLabels)
+        array.set(buyTpLines, 3, tmpTp4)
+        array.set(buyTpLabs, 3, tmpTp4Lab)
+
+    // TP5 — same 1.81% FINAL target printed in the BUY trade tag.
+    if showTPLevels and not na(buyLadderTP5)
+        [tmpTp5, tmpTp5Lab] = f_drawLadderLevel(
+             array.get(buyTpLines, 4),
+             array.get(buyTpLabs, 4),
+             ladderLeft,
+             buyLadderTP5,
+             ladderRight,
+             ladderLabelX,
+             "BUY TP5  1.81% FINAL  " + str.tostring(buyLadderTP5, format.mintick),
+             tpColor,
+             tpColor,
+             showLabels)
+        array.set(buyTpLines, 4, tmpTp5)
+        array.set(buyTpLabs, 4, tmpTp5Lab)
+
+    // SL — exact confirmed BUY SL when the current BUY setup is confirmed.
+    if showTPLevels and not na(buyLadderSL)
+        [tmpSl, tmpSlLab] = f_drawLadderLevel(
+             buyStopLine,
+             buyStopLab,
+             ladderLeft,
+             buyLadderSL,
+             ladderRight,
+             ladderLabelX,
+             "BUY SL  " + str.tostring(buyLadderSL, format.mintick),
+             sellColor,
+             sellColor,
+             showLabels)
+        buyStopLine := tmpSl
+        buyStopLab := tmpSlLab
+
+
+//====================================================
+// BUY cleanup
+//====================================================
+
+if barstate.islast and (not showBuy or not buyReady)
+    if not na(buyMainBox)
+        box.delete(buyMainBox)
+        buyMainBox := na
+    if not na(buyEntryBox)
+        box.delete(buyEntryBox)
+        buyEntryBox := na
+    if not na(buyFlipMark)
+        label.delete(buyFlipMark)
+        buyFlipMark := na
+    if not na(buyBreakLine)
+        line.delete(buyBreakLine)
+        buyBreakLine := na
+    if not na(buyBreakLab)
+        label.delete(buyBreakLab)
+        buyBreakLab := na
+    if not na(buyReversalLab)
+        label.delete(buyReversalLab)
+        buyReversalLab := na
+    for i = 0 to array.size(buyFibLines) - 1
+        oldLn = array.get(buyFibLines, i)
+        oldLb = array.get(buyFibLabs, i)
+        if not na(oldLn)
+            line.delete(oldLn)
+        if not na(oldLb)
+            label.delete(oldLb)
+        array.set(buyFibLines, i, na)
+        array.set(buyFibLabs, i, na)
+    for i = 0 to array.size(buyTpLines) - 1
+        oldLn = array.get(buyTpLines, i)
+        oldLb = array.get(buyTpLabs, i)
+        if not na(oldLn)
+            line.delete(oldLn)
+        if not na(oldLb)
+            label.delete(oldLb)
+        array.set(buyTpLines, i, na)
+        array.set(buyTpLabs, i, na)
+    if not na(buyTp4Line)
+        line.delete(buyTp4Line)
+        buyTp4Line := na
+    if not na(buyTp4Lab)
+        label.delete(buyTp4Lab)
+        buyTp4Lab := na
+    if not na(buyFinalTpLine)
+        line.delete(buyFinalTpLine)
+        buyFinalTpLine := na
+    if not na(buyFinalTpLab)
+        label.delete(buyFinalTpLab)
+        buyFinalTpLab := na
+    if not na(buyStopLine)
+        line.delete(buyStopLine)
+        buyStopLab := na
+    if not na(buyStopLab)
+        label.delete(buyStopLab)
+        buyStopLab := na
+
+//====================================================
+// SELL retrace drawing — same clean right-side ladder
+//====================================================
+
+if barstate.islast and showSell and sellReady
+    leftBar = math.min(bearStructureActive ? bearStructureStartBar : sellStartBar, bearStructureActive ? bearStructureEndBar : sellEndBar)
+    rightBar = extendToCurrent ? bar_index : math.max(bearStructureActive ? bearStructureStartBar : sellStartBar, bearStructureActive ? bearStructureEndBar : sellEndBar)
+    rightBar := math.max(rightBar, leftBar + 1)
+
+    topPrice = math.max(activeSellFibStartPrice, activeSellFibEndPrice)
+    botPrice = math.min(activeSellFibStartPrice, activeSellFibEndPrice)
+
+    if showZone and sellFlipActive
+        if not na(sellMainBox)
+            box.delete(sellMainBox)
+        sellMainBox := box.new(left=leftBar, top=topPrice, right=rightBar, bottom=botPrice, xloc=xloc.bar_index, bgcolor=color.new(sellColor, zoneTransp), border_color=color.new(sellColor, 40), border_width=1)
+
+        entryTop = f_sellLevel(topPrice, botPrice, 68.1)
+        entryBot = f_sellLevel(topPrice, botPrice, 88.0)
+        entryHi = math.max(entryTop, entryBot)
+        entryLo = math.min(entryTop, entryBot)
+
+//====================================================
+// PERFORMANCE / STRATEGY TESTER EXECUTION LAYER
+// This layer consumes only the existing confirmed Fib triggers and their
+// already-calculated SL/TP ladder. It does not create or modify signals.
+// Backtest mode is a TradingView simulation, NOT a broker execution record.
+// Each TP level closes 20%; all five exits share the confirmed SL.
+//====================================================
+if enableBacktest and barstate.isconfirmed and bullEntryTrigger and not na(confirmedBuyEntry) and not na(confirmedBuySL) and confirmedBuyQty > 0 and (na(lastSizingEntryTime) or lastSizingEntryTime != time)
+    strategy.entry("VT-FIB-BUY", strategy.long, qty=confirmedBuyQty, comment="Fib OB BUY")
+    lastSizingEntryTime := time
+    int buySizingIndex = array.size(sizingEntryTimes)
+    array.push(sizingEntryTimes, time)
+    array.push(sizingEntryIds, "VT-FIB-BUY")
+    map.put(sizingEntryMap, time, buySizingIndex)
+    array.push(sizingEntryQtys, confirmedBuyQty)
+    array.push(sizingEntryRiskCash, confirmedBuyCashRisk)
+    array.push(sizingClosedQtys, 0.0)
+    array.push(sizingClosedNets, 0.0)
+    array.push(sizingLastExitTimes, na)
+if enableBacktest and barstate.isconfirmed and bearEntryTrigger and not na(confirmedSellEntry) and not na(confirmedSellSL) and confirmedSellQty > 0 and (na(lastSizingEntryTime) or lastSizingEntryTime != time)
+    strategy.entry("VT-FIB-SELL", strategy.short, qty=confirmedSellQty, comment="Fib OB SELL")
+    lastSizingEntryTime := time
+    int sellSizingIndex = array.size(sizingEntryTimes)
+    array.push(sizingEntryTimes, time)
+    array.push(sizingEntryIds, "VT-FIB-SELL")
+    map.put(sizingEntryMap, time, sellSizingIndex)
+    array.push(sizingEntryQtys, confirmedSellQty)
+    array.push(sizingEntryRiskCash, confirmedSellCashRisk)
+    array.push(sizingClosedQtys, 0.0)
+    array.push(sizingClosedNets, 0.0)
+    array.push(sizingLastExitTimes, na)
+
+if enableBacktest and strategy.position_size > 0 and not na(confirmedBuySL)
+    if not na(confirmedBuyTP1)
+        strategy.exit("VT-BUY-TP1", from_entry="VT-FIB-BUY", stop=confirmedBuySL, limit=confirmedBuyTP1, qty_percent=20)
+    if not na(confirmedBuyTP2)
+        strategy.exit("VT-BUY-TP2", from_entry="VT-FIB-BUY", stop=confirmedBuySL, limit=confirmedBuyTP2, qty_percent=20)
+    if not na(confirmedBuyTP3)
+        strategy.exit("VT-BUY-TP3", from_entry="VT-FIB-BUY", stop=confirmedBuySL, limit=confirmedBuyTP3, qty_percent=20)
+    if not na(confirmedBuyTP4)
+        strategy.exit("VT-BUY-TP4", from_entry="VT-FIB-BUY", stop=confirmedBuySL, limit=confirmedBuyTP4, qty_percent=20)
+    if not na(confirmedBuyTP5)
+        strategy.exit("VT-BUY-TP5", from_entry="VT-FIB-BUY", stop=confirmedBuySL, limit=confirmedBuyTP5, qty_percent=20)
+
+if enableBacktest and strategy.position_size < 0 and not na(confirmedSellSL)
+    if not na(confirmedSellTP1)
+        strategy.exit("VT-SELL-TP1", from_entry="VT-FIB-SELL", stop=confirmedSellSL, limit=confirmedSellTP1, qty_percent=20)
+    if not na(confirmedSellTP2)
+        strategy.exit("VT-SELL-TP2", from_entry="VT-FIB-SELL", stop=confirmedSellSL, limit=confirmedSellTP2, qty_percent=20)
+    if not na(confirmedSellTP3)
+        strategy.exit("VT-SELL-TP3", from_entry="VT-FIB-SELL", stop=confirmedSellSL, limit=confirmedSellTP3, qty_percent=20)
+    if not na(confirmedSellTP4)
+        strategy.exit("VT-SELL-TP4", from_entry="VT-FIB-SELL", stop=confirmedSellSL, limit=confirmedSellTP4, qty_percent=20)
+    if not na(confirmedSellTP5)
+        strategy.exit("VT-SELL-TP5", from_entry="VT-FIB-SELL", stop=confirmedSellSL, limit=confirmedSellTP5, qty_percent=20)
+
+alertcondition(mtfBullAny, title="VaultTrades MTF Bullish OB Confirmed", message="VaultTrades MTF scanner confirmed a bullish historical OB mitigation and sweep/reclaim.")
+alertcondition(mtfBearAny, title="VaultTrades MTF Bearish OB Confirmed", message="VaultTrades MTF scanner confirmed a bearish historical OB mitigation and sweep/reclaim.")
+
