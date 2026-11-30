@@ -359,6 +359,23 @@ var float bearStructureLL = na
 var int bullStructureChochBar = na
 var int bearStructureChochBar = na
 
+// Confirmed impulse anchors remain immutable for the active setup/trade cycle.
+var bool bullStructureFibLocked = false
+var bool bearStructureFibLocked = false
+var float bullLockedFibStartPrice = na
+var float bullLockedFibEndPrice = na
+var int bullLockedFibStartBar = na
+var int bullLockedFibEndBar = na
+var float bearLockedFibStartPrice = na
+var float bearLockedFibEndPrice = na
+var int bearLockedFibStartBar = na
+var int bearLockedFibEndBar = na
+var bool bullTradeCycleActive = false
+var bool bearTradeCycleActive = false
+var int lifecycleClosedTrades = 0
+var int bullTradeEntryBar = na
+var int bearTradeEntryBar = na
+
 //====================================================
 // AUTO CURRENT SESSION MEMORY
 //====================================================
@@ -595,6 +612,7 @@ bullCHOCH =
      not bullChochPrinted and
      not na(bullSweepChochLevel) and
      not na(bullLiquiditySweepBar) and
+     not bullTradeCycleActive and not bearTradeCycleActive and
      high > bullSweepChochLevel + structureBreakBuffer and
      bar_index > bullLiquiditySweepBar
 
@@ -604,10 +622,17 @@ bearCHOCH =
      not bearChochPrinted and
      not na(bearSweepChochLevel) and
      not na(bearLiquiditySweepBar) and
+     not bullTradeCycleActive and not bearTradeCycleActive and
      low < bearSweepChochLevel - structureBreakBuffer and
      bar_index > bearLiquiditySweepBar
 
 if bullCHOCH
+    if not bearTradeCycleActive
+        bearStructureFibLocked := false
+        bearLockedFibStartPrice := na
+        bearLockedFibEndPrice := na
+        bearLockedFibStartBar := na
+        bearLockedFibEndBar := na
     bullChochPrinted := true
     bullStructureActive := true
     bearStructureActive := false
@@ -616,6 +641,11 @@ if bullCHOCH
     bullStructureStartBar := bullLiquiditySweepBar
     bullStructureEndBar := bar_index
     bullStructureChochBar := bar_index
+    bullStructureFibLocked := false
+    bullLockedFibStartPrice := na
+    bullLockedFibEndPrice := na
+    bullLockedFibStartBar := na
+    bullLockedFibEndBar := na
     bullLiquidityArmed := false
     bearLiquidityArmed := false
     bullStructureHH := high
@@ -626,6 +656,12 @@ if bullCHOCH
     structureTransitionStatus := "Bullish CHOCH Confirmed — Fib Updating"
 
 if bearCHOCH
+    if not bullTradeCycleActive
+        bullStructureFibLocked := false
+        bullLockedFibStartPrice := na
+        bullLockedFibEndPrice := na
+        bullLockedFibStartBar := na
+        bullLockedFibEndBar := na
     bearChochPrinted := true
     bearStructureActive := true
     bullStructureActive := false
@@ -634,6 +670,11 @@ if bearCHOCH
     bearStructureStartBar := bearLiquiditySweepBar
     bearStructureEndBar := bar_index
     bearStructureChochBar := bar_index
+    bearStructureFibLocked := false
+    bearLockedFibStartPrice := na
+    bearLockedFibEndPrice := na
+    bearLockedFibStartBar := na
+    bearLockedFibEndBar := na
     bearLiquidityArmed := false
     bullLiquidityArmed := false
     bearStructureLL := low
@@ -645,19 +686,36 @@ if bearCHOCH
 
 // Live impulse extension: follow new HH/LL wicks while the leg is valid.
 // This prevents the Fib endpoint from remaining frozen at the CHOCH candle.
-if bullStructureActive and not bullCHOCH and high > bullStructureEndPrice
+if bullStructureActive and not bullStructureFibLocked and not bullCHOCH and high > bullStructureEndPrice
     bullStructureEndPrice := high
     bullStructureEndBar := bar_index
     bullStructureHH := high
     bullStructureChochBar := bar_index
     structureTransitionStatus := "Bullish Impulse Updating — new HH"
 
-if bearStructureActive and not bearCHOCH and low < bearStructureEndPrice
+if bearStructureActive and not bearStructureFibLocked and not bearCHOCH and low < bearStructureEndPrice
     bearStructureEndPrice := low
     bearStructureEndBar := bar_index
     bearStructureLL := low
     bearStructureChochBar := bar_index
     structureTransitionStatus := "Bearish Impulse Updating — new LL"
+
+// Option B: lock only after the latest impulse extreme is confirmed as a native pivot.
+if bullStructureActive and not bullStructureFibLocked and not na(ph) and lastPivotHighBar == bullStructureEndBar and bar_index > bullStructureEndBar
+    bullStructureFibLocked := true
+    bullLockedFibStartPrice := bullStructureStartPrice
+    bullLockedFibEndPrice := bullStructureEndPrice
+    bullLockedFibStartBar := bullStructureStartBar
+    bullLockedFibEndBar := bullStructureEndBar
+    structureTransitionStatus := "Bullish Impulse Confirmed — Fib Locked"
+
+if bearStructureActive and not bearStructureFibLocked and not na(pl) and lastPivotLowBar == bearStructureEndBar and bar_index > bearStructureEndBar
+    bearStructureFibLocked := true
+    bearLockedFibStartPrice := bearStructureStartPrice
+    bearLockedFibEndPrice := bearStructureEndPrice
+    bearLockedFibStartBar := bearStructureStartBar
+    bearLockedFibEndBar := bearStructureEndBar
+    structureTransitionStatus := "Bearish Impulse Confirmed — Fib Locked"
 
 // Track confirmed pullback structure without replacing wick-to-wick anchors.
 if bullStructureActive and not na(pl) and bar_index - effectivePivotLen > bullStructureChochBar
@@ -682,22 +740,34 @@ if bearSweepExpired
 // Expiry is measured from the last impulse extension, not only initial CHOCH.
 bullStructureExpired =
      bullStructureActive and
+     not bullStructureFibLocked and
      not na(bullStructureChochBar) and
      bar_index - bullStructureChochBar > structureInvalidateBars
 
 bearStructureExpired =
      bearStructureActive and
+     not bearStructureFibLocked and
      not na(bearStructureChochBar) and
      bar_index - bearStructureChochBar > structureInvalidateBars
 
-if bullStructureExpired or (bullStructureActive and not na(bullStructureStartPrice) and low < bullStructureStartPrice)
+if bullStructureExpired or (bullStructureActive and not bullTradeCycleActive and not na(bullStructureStartPrice) and low < bullStructureStartPrice)
     bullStructureActive := false
+    bullStructureFibLocked := false
+    bullLockedFibStartPrice := na
+    bullLockedFibEndPrice := na
+    bullLockedFibStartBar := na
+    bullLockedFibEndBar := na
     bullStructureHH := na
     bullStructureHL := na
     structureTransitionStatus := "Bullish Projection Invalidated — waiting for Sweep"
 
-if bearStructureExpired or (bearStructureActive and not na(bearStructureStartPrice) and high > bearStructureStartPrice)
+if bearStructureExpired or (bearStructureActive and not bearTradeCycleActive and not na(bearStructureStartPrice) and high > bearStructureStartPrice)
     bearStructureActive := false
+    bearStructureFibLocked := false
+    bearLockedFibStartPrice := na
+    bearLockedFibEndPrice := na
+    bearLockedFibStartBar := na
+    bearLockedFibEndBar := na
     bearStructureLL := na
     bearStructureLH := na
     structureTransitionStatus := "Bearish Projection Invalidated — waiting for Sweep"
@@ -1073,10 +1143,10 @@ sellFlipActive =
 
 // Build score Fib levels from the SAME active impulse anchors used by entries:
 // structural sweep/CHOCH anchors take priority over session anchors.
-scoreBuyStart = bullStructureActive ? bullStructureStartPrice : buyStartPrice
-scoreBuyEnd = bullStructureActive ? bullStructureEndPrice : buyEndPrice
-scoreSellStart = bearStructureActive ? bearStructureStartPrice : sellStartPrice
-scoreSellEnd = bearStructureActive ? bearStructureEndPrice : sellEndPrice
+scoreBuyStart = bullStructureFibLocked ? bullLockedFibStartPrice : bullStructureActive ? bullStructureStartPrice : buyStartPrice
+scoreBuyEnd = bullStructureFibLocked ? bullLockedFibEndPrice : bullStructureActive ? bullStructureEndPrice : buyEndPrice
+scoreSellStart = bearStructureFibLocked ? bearLockedFibStartPrice : bearStructureActive ? bearStructureStartPrice : sellStartPrice
+scoreSellEnd = bearStructureFibLocked ? bearLockedFibEndPrice : bearStructureActive ? bearStructureEndPrice : sellEndPrice
 
 scoreBuyFibReady =
      not na(scoreBuyStart) and not na(scoreBuyEnd) and
@@ -1205,10 +1275,10 @@ m5BearEntryDisplacement =
 // not confirmations. Existing confirmation logic below is unchanged.
 //====================================================
 
-activeBuyFibStartPrice = bullStructureActive ? bullStructureStartPrice : buyStartPrice
-activeBuyFibEndPrice   = bullStructureActive ? bullStructureEndPrice   : buyEndPrice
-activeSellFibStartPrice = bearStructureActive ? bearStructureStartPrice : sellStartPrice
-activeSellFibEndPrice   = bearStructureActive ? bearStructureEndPrice   : sellEndPrice
+activeBuyFibStartPrice = bullStructureFibLocked ? bullLockedFibStartPrice : bullStructureActive ? bullStructureStartPrice : buyStartPrice
+activeBuyFibEndPrice   = bullStructureFibLocked ? bullLockedFibEndPrice : bullStructureActive ? bullStructureEndPrice : buyEndPrice
+activeSellFibStartPrice = bearStructureFibLocked ? bearLockedFibStartPrice : bearStructureActive ? bearStructureStartPrice : sellStartPrice
+activeSellFibEndPrice   = bearStructureFibLocked ? bearLockedFibEndPrice : bearStructureActive ? bearStructureEndPrice : sellEndPrice
 
 activeBuyFibReady =
      not na(activeBuyFibStartPrice) and
@@ -1749,6 +1819,7 @@ if targetOBKeepUntilInvalid
 
 bullInstitutionalOrder =
      silverBulletActive and
+     (not bullStructureActive or bullStructureFibLocked) and
      (bullStructureActive or buyReady) and
      buyFlipActive and
      close[1] < open[1] and
@@ -1757,6 +1828,7 @@ bullInstitutionalOrder =
 
 bearInstitutionalOrder =
      silverBulletActive and
+     (not bearStructureActive or bearStructureFibLocked) and
      (bearStructureActive or sellReady) and
      sellFlipActive and
      close[1] > open[1] and
@@ -1786,14 +1858,28 @@ var string bearEntryQuality = ""
 
 silverBulletWindowJustClosed = not silverBulletActive and silverBulletActive[1]
 if silverBulletWindowJustClosed
-    bullEntryState := 0
-    bearEntryState := 0
-    bullSelectedFib := na
-    bearSelectedFib := na
-    bullEntryQuality := ""
-    bearEntryQuality := ""
-    bullPullbackBar := na
-    bearPullbackBar := na
+    if not bullTradeCycleActive and bullEntryState != 4
+        bullStructureFibLocked := false
+        bullLockedFibStartPrice := na
+        bullLockedFibEndPrice := na
+        bullLockedFibStartBar := na
+        bullLockedFibEndBar := na
+        bullStructureActive := false
+        bullEntryState := 0
+        bullSelectedFib := na
+        bullEntryQuality := ""
+        bullPullbackBar := na
+    if not bearTradeCycleActive and bearEntryState != 4
+        bearStructureFibLocked := false
+        bearLockedFibStartPrice := na
+        bearLockedFibEndPrice := na
+        bearLockedFibStartBar := na
+        bearLockedFibEndBar := na
+        bearStructureActive := false
+        bearEntryState := 0
+        bearSelectedFib := na
+        bearEntryQuality := ""
+        bearPullbackBar := na
 
 if bullInstitutionalOrder
     bullEntryState := 1
@@ -1904,11 +1990,25 @@ bearWindowExpired =
 
 if bullWindowExpired
     bullEntryState := 0
+    if not bullTradeCycleActive
+        bullStructureFibLocked := false
+        bullLockedFibStartPrice := na
+        bullLockedFibEndPrice := na
+        bullLockedFibStartBar := na
+        bullLockedFibEndBar := na
+        bullStructureActive := false
     bullSelectedFib := na
     bullEntryQuality := ""
 
 if bearWindowExpired
     bearEntryState := 0
+    if not bearTradeCycleActive
+        bearStructureFibLocked := false
+        bearLockedFibStartPrice := na
+        bearLockedFibEndPrice := na
+        bearLockedFibStartBar := na
+        bearLockedFibEndBar := na
+        bearStructureActive := false
     bearSelectedFib := na
     bearEntryQuality := ""
 
@@ -2496,6 +2596,8 @@ if bullEntryTrigger
     confirmedBuyCashRisk := not na(confirmedBuySL) ? f_toAccountCurrency(math.abs(confirmedBuyEntry - confirmedBuySL) * confirmedBuyQty * pointValueForSizing) : 0.0
 
     bullEntryState := 4
+    bullTradeCycleActive := true
+    bullTradeEntryBar := bar_index
     autoActiveFib := "Buy"
 
 if bearEntryTrigger
@@ -2518,7 +2620,43 @@ if bearEntryTrigger
     confirmedSellCashRisk := not na(confirmedSellSL) ? f_toAccountCurrency(math.abs(confirmedSellSL - confirmedSellEntry) * confirmedSellQty * pointValueForSizing) : 0.0
 
     bearEntryState := 4
+    bearTradeCycleActive := true
+    bearTradeEntryBar := bar_index
     autoActiveFib := "Sell"
+
+if not bullTradeCycleActive and not bearTradeCycleActive
+    lifecycleClosedTrades := strategy.closedtrades
+
+bool bullCycleComplete = bullTradeCycleActive and (
+     (enableBacktest and strategy.closedtrades > lifecycleClosedTrades and strategy.position_size == 0) or
+     (not enableBacktest and bar_index > bullTradeEntryBar and (high >= confirmedBuyTP5 or low <= confirmedBuySL)))
+bool bearCycleComplete = bearTradeCycleActive and (
+     (enableBacktest and strategy.closedtrades > lifecycleClosedTrades and strategy.position_size == 0) or
+     (not enableBacktest and bar_index > bearTradeEntryBar and (low <= confirmedSellTP5 or high >= confirmedSellSL)))
+
+if bullCycleComplete
+    bullTradeCycleActive := false
+    bullStructureActive := false
+    bullStructureFibLocked := false
+    bullLockedFibStartPrice := na
+    bullLockedFibEndPrice := na
+    bullLockedFibStartBar := na
+    bullLockedFibEndBar := na
+    bullEntryState := 0
+    bullSelectedFib := na
+    lifecycleClosedTrades := strategy.closedtrades
+
+if bearCycleComplete
+    bearTradeCycleActive := false
+    bearStructureActive := false
+    bearStructureFibLocked := false
+    bearLockedFibStartPrice := na
+    bearLockedFibEndPrice := na
+    bearLockedFibStartBar := na
+    bearLockedFibEndBar := na
+    bearEntryState := 0
+    bearSelectedFib := na
+    lifecycleClosedTrades := strategy.closedtrades
 
 //====================================================
 // 61.8% Confirmation Reference
