@@ -471,32 +471,37 @@ f_h1ControlState() =>
     var bool h1BullLocked = false
     var bool h1BearLocked = false
 
-    float h1PH = ta.pivothigh(high, h1ControlPivotLen, h1ControlPivotLen)
-    float h1PL = ta.pivotlow(low, h1ControlPivotLen, h1ControlPivotLen)
+    // Read only the prior, fully closed H1 candle and prior confirmed pivot.
+    // The security call uses lookahead_on safely because every input is offset.
+    float h1ConfirmedClose = close[1]
+    float h1ConfirmedHigh = high[1]
+    float h1ConfirmedLow = low[1]
+    float h1PH = ta.pivothigh(high, h1ControlPivotLen, h1ControlPivotLen)[1]
+    float h1PL = ta.pivotlow(low, h1ControlPivotLen, h1ControlPivotLen)[1]
 
-    if barstate.isconfirmed
+    if not na(h1ConfirmedClose)
         if not na(h1PH)
             h1LastPivotHigh := h1PH
         if not na(h1PL)
             h1LastPivotLow := h1PL
 
         if h1Direction == 0
-            if not na(h1LastPivotHigh) and close > h1LastPivotHigh and not na(h1LastPivotLow)
+            if not na(h1LastPivotHigh) and h1ConfirmedClose > h1LastPivotHigh and not na(h1LastPivotLow)
                 h1Direction := 1
                 h1ProtectedLow := h1LastPivotLow
                 h1BullLegLow := h1LastPivotLow
-                h1BullLegHigh := high
+                h1BullLegHigh := h1ConfirmedHigh
                 h1BullLocked := false
-            else if not na(h1LastPivotLow) and close < h1LastPivotLow and not na(h1LastPivotHigh)
+            else if not na(h1LastPivotLow) and h1ConfirmedClose < h1LastPivotLow and not na(h1LastPivotHigh)
                 h1Direction := -1
                 h1ProtectedHigh := h1LastPivotHigh
                 h1BearLegHigh := h1LastPivotHigh
-                h1BearLegLow := low
+                h1BearLegLow := h1ConfirmedLow
                 h1BearLocked := false
 
         else if h1Direction == 1
-            if na(h1BullLegHigh) or high > h1BullLegHigh
-                h1BullLegHigh := high
+            if na(h1BullLegHigh) or h1ConfirmedHigh > h1BullLegHigh
+                h1BullLegHigh := h1ConfirmedHigh
                 h1BullLocked := false
             // Refresh the protected higher low only when a higher pivot low confirms.
             if not na(h1PL) and (na(h1ProtectedLow) or h1PL > h1ProtectedLow)
@@ -504,16 +509,16 @@ f_h1ControlState() =>
 
             // A confirmed H1 close below the protected higher low
             // invalidates the prior bullish Fib and starts the bearish leg.
-            if not na(h1ProtectedLow) and close < h1ProtectedLow
+            if not na(h1ProtectedLow) and h1ConfirmedClose < h1ProtectedLow
                 h1Direction := -1
                 h1BearLegHigh := h1BullLegHigh
-                h1BearLegLow := low
+                h1BearLegLow := h1ConfirmedLow
                 h1ProtectedHigh := h1LastPivotHigh
                 h1BearLocked := false
 
         else if h1Direction == -1
-            if na(h1BearLegLow) or low < h1BearLegLow
-                h1BearLegLow := low
+            if na(h1BearLegLow) or h1ConfirmedLow < h1BearLegLow
+                h1BearLegLow := h1ConfirmedLow
                 h1BearLocked := false
             // Refresh the protected lower high only when a lower pivot high confirms.
             if not na(h1PH) and (na(h1ProtectedHigh) or h1PH < h1ProtectedHigh)
@@ -521,14 +526,14 @@ f_h1ControlState() =>
 
             // A confirmed H1 close above the protected lower high
             // invalidates the bearish Fib and restores bullish control.
-            if not na(h1ProtectedHigh) and close > h1ProtectedHigh and not na(h1LastPivotLow)
+            if not na(h1ProtectedHigh) and h1ConfirmedClose > h1ProtectedHigh and not na(h1LastPivotLow)
                 h1Direction := 1
                 h1ProtectedLow := h1LastPivotLow
                 h1BullLegLow := h1LastPivotLow
-                h1BullLegHigh := high
+                h1BullLegHigh := h1ConfirmedHigh
                 h1BullLocked := false
 
-        // Lock an impulse endpoint only after the corresponding H1 pivot confirms.
+        // Lock an impulse endpoint only after its corresponding H1 pivot confirms.
         if h1Direction == 1 and not na(h1PH) and not na(h1BullLegHigh) and math.abs(h1PH - h1BullLegHigh) <= syminfo.mintick
             h1BullLocked := true
         if h1Direction == -1 and not na(h1PL) and not na(h1BearLegLow) and math.abs(h1PL - h1BearLegLow) <= syminfo.mintick
@@ -649,7 +654,7 @@ if not na(pl)
      "60",
      f_h1ControlState(),
      barmerge.gaps_off,
-     barmerge.lookahead_off)
+     barmerge.lookahead_on)
 
 //====================================================
 // EARLY LIQUIDITY -> CHOCH -> LIVE STRUCTURE PROJECTION
