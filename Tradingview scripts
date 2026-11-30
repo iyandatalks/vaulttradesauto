@@ -498,6 +498,9 @@ f_h1ControlState() =>
             if na(h1BullLegHigh) or high > h1BullLegHigh
                 h1BullLegHigh := high
                 h1BullLocked := false
+            // Refresh the protected higher low only when a higher pivot low confirms.
+            if not na(h1PL) and (na(h1ProtectedLow) or h1PL > h1ProtectedLow)
+                h1ProtectedLow := h1PL
 
             // A confirmed H1 close below the protected higher low
             // invalidates the prior bullish Fib and starts the bearish leg.
@@ -512,6 +515,9 @@ f_h1ControlState() =>
             if na(h1BearLegLow) or low < h1BearLegLow
                 h1BearLegLow := low
                 h1BearLocked := false
+            // Refresh the protected lower high only when a lower pivot high confirms.
+            if not na(h1PH) and (na(h1ProtectedHigh) or h1PH < h1ProtectedHigh)
+                h1ProtectedHigh := h1PH
 
             // A confirmed H1 close above the protected lower high
             // invalidates the bearish Fib and restores bullish control.
@@ -523,9 +529,9 @@ f_h1ControlState() =>
                 h1BullLocked := false
 
         // Lock an impulse endpoint only after the corresponding H1 pivot confirms.
-        if h1Direction == 1 and not na(h1PL) and not na(h1BullLegLow) and math.abs(h1PL - h1BullLegLow) <= syminfo.mintick
+        if h1Direction == 1 and not na(h1PH) and not na(h1BullLegHigh) and math.abs(h1PH - h1BullLegHigh) <= syminfo.mintick
             h1BullLocked := true
-        if h1Direction == -1 and not na(h1PH) and not na(h1BearLegHigh) and math.abs(h1PH - h1BearLegHigh) <= syminfo.mintick
+        if h1Direction == -1 and not na(h1PL) and not na(h1BearLegLow) and math.abs(h1PL - h1BearLegLow) <= syminfo.mintick
             h1BearLocked := true
 
     [h1Direction, h1BullLegLow, h1BullLegHigh, h1BearLegHigh, h1BearLegLow, h1BullLocked, h1BearLocked]
