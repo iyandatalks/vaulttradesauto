@@ -1,6 +1,6 @@
 //@version=6
 
-strategy("Vaulttrades FIB Retrace with OB — Environment Audit", overlay=true, pyramiding=0, initial_capital=5000, currency=currency.USD, process_orders_on_close=true, calc_on_order_fills=true, max_lines_count=500, max_labels_count=500, max_boxes_count=150)
+strategy("Vaulttrades FIB Retrace with OB — H1 Controlled Fib Test", overlay=true, pyramiding=0, initial_capital=5000, currency=currency.USD, process_orders_on_close=true, calc_on_order_fills=true, max_lines_count=500, max_labels_count=500, max_boxes_count=150)
 
 //====================================================
 // Inputs
@@ -148,6 +148,12 @@ showStructureFib        = input.bool(true, "Show Structure Impulse Fib")
 structureUseCompletedSessionLiquidity = input.bool(true, "Use Completed Session High/Low Liquidity")
 structureInvalidateBars = input.int(20, "Structure Projection Valid Bars", minval=1)
 structureBreakBuffer    = input.float(0.0, "CHOCH Break Buffer", minval=0.0, step=0.1)
+
+// H1 is the controlling timeframe for the active market-structure state.
+// Lower-timeframe structure and OB confirmations remain supporting/execution evidence.
+h1ControlEnabled = input.bool(true, "Use H1 as Controlling Structure for Fib")
+h1ControlPivotLen = input.int(3, "H1 Control Swing Length", minval=2, maxval=10)
+
 
 //====================================================
 // TARGET LIQUIDITY / TARGET ORDER BLOCK REFERENCE
@@ -445,6 +451,85 @@ f_price(_useManual, _manualPrice, _autoPrice) =>
 f_yesNo(_b) =>
     _b ? "YES" : "NO"
 
+//====================================================
+// CONFIRMED H1 STRUCTURAL AUTHORITY
+// The H1 close through the protected swing changes the
+// controlling Fib direction. Lower-TF CHOCH/OB states do
+// not independently overwrite this controlling direction.
+// State updates only on confirmed H1 bars (no intrabar flip).
+//====================================================
+f_h1ControlState() =>
+    var float h1LastPivotHigh = na
+    var float h1LastPivotLow = na
+    var int h1Direction = 0
+    var float h1ProtectedLow = na
+    var float h1ProtectedHigh = na
+    var float h1BullLegLow = na
+    var float h1BullLegHigh = na
+    var float h1BearLegHigh = na
+    var float h1BearLegLow = na
+    var bool h1BullLocked = false
+    var bool h1BearLocked = false
+
+    float h1PH = ta.pivothigh(high, h1ControlPivotLen, h1ControlPivotLen)
+    float h1PL = ta.pivotlow(low, h1ControlPivotLen, h1ControlPivotLen)
+
+    if barstate.isconfirmed
+        if not na(h1PH)
+            h1LastPivotHigh := h1PH
+        if not na(h1PL)
+            h1LastPivotLow := h1PL
+
+        if h1Direction == 0
+            if not na(h1LastPivotHigh) and close > h1LastPivotHigh and not na(h1LastPivotLow)
+                h1Direction := 1
+                h1ProtectedLow := h1LastPivotLow
+                h1BullLegLow := h1LastPivotLow
+                h1BullLegHigh := high
+                h1BullLocked := false
+            else if not na(h1LastPivotLow) and close < h1LastPivotLow and not na(h1LastPivotHigh)
+                h1Direction := -1
+                h1ProtectedHigh := h1LastPivotHigh
+                h1BearLegHigh := h1LastPivotHigh
+                h1BearLegLow := low
+                h1BearLocked := false
+
+        else if h1Direction == 1
+            if na(h1BullLegHigh) or high > h1BullLegHigh
+                h1BullLegHigh := high
+                h1BullLocked := false
+
+            // A confirmed H1 close below the protected higher low
+            // invalidates the prior bullish Fib and starts the bearish leg.
+            if not na(h1ProtectedLow) and close < h1ProtectedLow
+                h1Direction := -1
+                h1BearLegHigh := h1BullLegHigh
+                h1BearLegLow := low
+                h1ProtectedHigh := h1LastPivotHigh
+                h1BearLocked := false
+
+        else if h1Direction == -1
+            if na(h1BearLegLow) or low < h1BearLegLow
+                h1BearLegLow := low
+                h1BearLocked := false
+
+            // A confirmed H1 close above the protected lower high
+            // invalidates the bearish Fib and restores bullish control.
+            if not na(h1ProtectedHigh) and close > h1ProtectedHigh and not na(h1LastPivotLow)
+                h1Direction := 1
+                h1ProtectedLow := h1LastPivotLow
+                h1BullLegLow := h1LastPivotLow
+                h1BullLegHigh := high
+                h1BullLocked := false
+
+        // Lock an impulse endpoint only after the corresponding H1 pivot confirms.
+        if h1Direction == 1 and not na(h1PL) and not na(h1BullLegLow) and math.abs(h1PL - h1BullLegLow) <= syminfo.mintick
+            h1BullLocked := true
+        if h1Direction == -1 and not na(h1PH) and not na(h1BearLegHigh) and math.abs(h1PH - h1BearLegHigh) <= syminfo.mintick
+            h1BearLocked := true
+
+    [h1Direction, h1BullLegLow, h1BullLegHigh, h1BearLegHigh, h1BearLegLow, h1BullLocked, h1BearLocked]
+
 f_setCell(_tbl, _c, _r, _txt, _bg, _tc) =>
     table.cell(_tbl, _c, _r, _txt, text_color=_tc, bgcolor=_bg)
 
@@ -551,6 +636,14 @@ if not na(ph)
 if not na(pl)
     lastPivotLow := pl
     lastPivotLowBar := bar_index - effectivePivotLen
+
+// H1 structural state is evaluated on the H1 feed regardless of the chart timeframe.
+[h1ControlDirection, h1BullImpulseLow, h1BullImpulseHigh, h1BearImpulseHigh, h1BearImpulseLow, h1BullImpulseLocked, h1BearImpulseLocked] = request.security(
+     syminfo.tickerid,
+     "60",
+     f_h1ControlState(),
+     barmerge.gaps_off,
+     barmerge.lookahead_off)
 
 //====================================================
 // EARLY LIQUIDITY -> CHOCH -> LIVE STRUCTURE PROJECTION
@@ -776,6 +869,64 @@ if not showStructureEngine
     structureTransitionStatus := "Transition Engine Disabled"
 else if not bullStructureActive and not bearStructureActive and not bullLiquidityArmed and not bearLiquidityArmed and not bullStructureExpired and not bearStructureExpired
     structureTransitionStatus := "Waiting for Sweep"
+
+//====================================================
+// H1 CONTROLLING STRUCTURE -> ACTIVE FIB HAND-OFF
+// This override runs after the chart-timeframe transition engine.
+// H1 confirmed structure controls the active Fib direction/anchors;
+// M5/M15/M30/H4 OB confirmations remain visible as separate evidence.
+//====================================================
+if h1ControlEnabled and h1ControlDirection == -1 and not na(h1BearImpulseHigh) and not na(h1BearImpulseLow) and h1BearImpulseHigh > h1BearImpulseLow
+    bullStructureActive := false
+    bullStructureFibLocked := false
+    bullLockedFibStartPrice := na
+    bullLockedFibEndPrice := na
+    bullLockedFibStartBar := na
+    bullLockedFibEndBar := na
+    bearStructureActive := true
+    bearStructureStartPrice := h1BearImpulseHigh
+    bearStructureEndPrice := h1BearImpulseLow
+    bearStructureStartBar := bar_index
+    bearStructureEndBar := bar_index
+    bearStructureFibLocked := h1BearImpulseLocked
+    if h1BearImpulseLocked
+        bearLockedFibStartPrice := h1BearImpulseHigh
+        bearLockedFibEndPrice := h1BearImpulseLow
+        bearLockedFibStartBar := bar_index
+        bearLockedFibEndBar := bar_index
+    else
+        bearLockedFibStartPrice := na
+        bearLockedFibEndPrice := na
+        bearLockedFibStartBar := na
+        bearLockedFibEndBar := na
+    autoActiveFib := "Sell"
+    structureTransitionStatus := h1BearImpulseLocked ? "H1 Bearish Structure Confirmed — Fib Locked" : "H1 Bearish Structure Confirmed — Fib Updating"
+
+if h1ControlEnabled and h1ControlDirection == 1 and not na(h1BullImpulseLow) and not na(h1BullImpulseHigh) and h1BullImpulseHigh > h1BullImpulseLow
+    bearStructureActive := false
+    bearStructureFibLocked := false
+    bearLockedFibStartPrice := na
+    bearLockedFibEndPrice := na
+    bearLockedFibStartBar := na
+    bearLockedFibEndBar := na
+    bullStructureActive := true
+    bullStructureStartPrice := h1BullImpulseLow
+    bullStructureEndPrice := h1BullImpulseHigh
+    bullStructureStartBar := bar_index
+    bullStructureEndBar := bar_index
+    bullStructureFibLocked := h1BullImpulseLocked
+    if h1BullImpulseLocked
+        bullLockedFibStartPrice := h1BullImpulseLow
+        bullLockedFibEndPrice := h1BullImpulseHigh
+        bullLockedFibStartBar := bar_index
+        bullLockedFibEndBar := bar_index
+    else
+        bullLockedFibStartPrice := na
+        bullLockedFibEndPrice := na
+        bullLockedFibStartBar := na
+        bullLockedFibEndBar := na
+    autoActiveFib := "Buy"
+    structureTransitionStatus := h1BullImpulseLocked ? "H1 Bullish Structure Confirmed — Fib Locked" : "H1 Bullish Structure Confirmed — Fib Updating"
 
 //====================================================
 // AUTO CURRENT SESSION ANCHOR SELECTION
@@ -1177,8 +1328,8 @@ sellLiquiditySweep = pdhSweep or pwhSweep
 
 // Per-side availability: unavailable data is removed from the denominator,
 // then the available positive score is rescaled to a 0-100 basis.
-buyFibAvailable = scoreBuyFibReady
-sellFibAvailable = scoreSellFibReady
+buyFibAvailable = scoreBuyFibReady and (not h1ControlEnabled or h1ControlDirection != -1)
+sellFibAvailable = scoreSellFibReady and (not h1ControlEnabled or h1ControlDirection != 1)
 buyStructureAvailable = showStructureEngine
 sellStructureAvailable = showStructureEngine
 buyLiquidityAvailable = not na(pdLow) or not na(pwLow)
@@ -1270,7 +1421,7 @@ m5BearEntryDisplacement =
 // Structure impulse takes priority after CHOCH.
 // Before that event, the existing session Fib remains intact.
 // Session anchors are actual session HIGH/LOW wick extremes.
-// Structure anchors are the actual sweep/CHOCH HIGH/LOW wicks.
+// Structure anchors are the H1 controlling impulse HIGH/LOW wicks when enabled.
 // The 68.1%, 78.6% and 88.0% levels are LOCATION/ENTRY LEVELS,
 // not confirmations. Existing confirmation logic below is unchanged.
 //====================================================
